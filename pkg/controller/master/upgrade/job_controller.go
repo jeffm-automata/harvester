@@ -59,6 +59,13 @@ const (
 	// maxNodeJobMessageLength bounds the termination message of a failed node job pod that is copied into the
 	// Upgrade's node status (the kubelet itself keeps up to 4096 bytes per container).
 	maxNodeJobMessageLength = 1024
+
+	// nodeReasonStoppedOnPreviousOS is the node status reason when a node job exited with nodeJobNoRetryExitCode:
+	// the job stopped on purpose, was not retried, and the node runs the OS it ran before the job (for example its
+	// new OS failed to boot and it came back on the previous one). The node state is Failed, so the Upgrade stops.
+	nodeReasonStoppedOnPreviousOS = "StoppedOnPreviousOS"
+	// nodeMessageStoppedOnPreviousOS is the message for that reason when the job wrote no termination message.
+	nodeMessageStoppedOnPreviousOS = "The node's upgrade job stopped and was not retried; the node runs the OS it ran before the upgrade. See the job's pod log for the cause."
 )
 
 // jobHandler syncs upgrade CRD status on upgrade job changes
@@ -143,11 +150,15 @@ func (h *jobHandler) syncNodeJob(job *batchv1.Job) (*batchv1.Job, error) {
 	postDrained := false
 	for _, condition := range job.Status.Conditions {
 		if condition.Type == batchv1.JobFailed && condition.Status == "True" {
-			reason, message := h.nodeJobFailureStatus(job, condition)
-			if current, ok := upgrade.Status.NodeStatuses[nodeName]; ok && message == condition.Message &&
-				current.State == StateFailed && current.Reason == reason && current.Message != "" {
-				// The pod that gave the cause is gone (for example deleted by hand); keep the cause already shown.
-				message = current.Message
+			reason, message, fromPod := h.nodeJobFailureStatus(job, condition)
+			if current, ok := upgrade.Status.NodeStatuses[nodeName]; ok && !fromPod &&
+				current.State == StateFailed && current.Message != "" {
+				// The pod that gave the cause is gone (for example deleted by hand); keep what is already shown.
+				reason, message = current.Reason, current.Message
+			}
+			if reason == nodeReasonStoppedOnPreviousOS {
+				logrus.WithFields(logrus.Fields{"job": job.Name, "node": nodeName}).
+					Infof("Node job stopped without retry; the node runs its previous OS: %s", message)
 			}
 			setNodeUpgradeStatus(toUpdate, nodeName, StateFailed, reason, message)
 		} else if condition.Type == batchv1.JobComplete && condition.Status == "True" {
@@ -235,20 +246,32 @@ func (h *jobHandler) syncNodeJob(job *batchv1.Job) (*batchv1.Job, error) {
 	return job, nil
 }
 
-// nodeJobFailureStatus returns the reason and message for the node status of a failed node upgrade job. The reason is
-// the Job's own condition reason. The message is the termination message of the newest failed pod's upgrade container
-// (what the job wrote to /dev/termination-log), bounded in length; without one it is the Job condition's message, as
-// before.
-func (h *jobHandler) nodeJobFailureStatus(job *batchv1.Job, condition batchv1.JobCondition) (string, string) {
+// nodeJobFailureStatus returns the reason and message for the node status of a failed node upgrade job, and whether
+// they come from a pod.
+//   - The upgrade container of the newest failed pod exited with nodeJobNoRetryExitCode: the job stopped on purpose
+//     and the node runs the OS it ran before the job. The reason is nodeReasonStoppedOnPreviousOS and the message the
+//     container's termination message, or a fixed text if it wrote none.
+//   - Otherwise the reason is the Job's own condition reason, and the message the container's termination message
+//     (what the job wrote to /dev/termination-log), or the Job condition's message if there is none, as before.
+//
+// Messages are bounded in length.
+func (h *jobHandler) nodeJobFailureStatus(job *batchv1.Job, condition batchv1.JobCondition) (string, string, bool) {
 	reason, message := condition.Reason, condition.Message
 	terminated := h.newestFailedNodeJobContainer(job)
 	if terminated == nil {
-		return reason, message
+		return reason, message, false
 	}
-	if m := boundNodeJobMessage(terminated.Message); m != "" {
-		message = m
+	m := boundNodeJobMessage(terminated.Message)
+	if terminated.ExitCode == nodeJobNoRetryExitCode {
+		if m == "" {
+			m = nodeMessageStoppedOnPreviousOS
+		}
+		return nodeReasonStoppedOnPreviousOS, m, true
 	}
-	return reason, message
+	if m == "" {
+		return reason, message, false
+	}
+	return reason, m, true
 }
 
 // newestFailedNodeJobContainer returns the terminated state of the upgrade container of the job's newest failed pod,

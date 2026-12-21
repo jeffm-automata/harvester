@@ -108,6 +108,7 @@ func TestJobHandler_syncNodeJobFailed(t *testing.T) {
 	var testCases = []struct {
 		name            string
 		pods            []*corev1.Pod
+		currentReason   string
 		currentMessage  string
 		expectedReason  string
 		expectedMessage string
@@ -146,6 +147,34 @@ func TestJobHandler_syncNodeJobFailed(t *testing.T) {
 			expectedMessage: strings.Repeat("x", maxNodeJobMessageLength-4) + " ...",
 		},
 		{
+			name:            "node fell back to its previous OS: explicit reason, cause copied",
+			pods:            []*corev1.Pod{newTestNodeJobPod("p1", t0, nodeJobNoRetryExitCode, "E3M-UPGRADE-ROLLED-BACK: snapshot 4 failed its trial boot | node test-node")},
+			expectedReason:  nodeReasonStoppedOnPreviousOS,
+			expectedMessage: "E3M-UPGRADE-ROLLED-BACK: snapshot 4 failed its trial boot | node test-node",
+		},
+		{
+			name:            "node fell back to its previous OS without a termination message: fixed text",
+			pods:            []*corev1.Pod{newTestNodeJobPod("p1", t0, nodeJobNoRetryExitCode, "")},
+			expectedReason:  nodeReasonStoppedOnPreviousOS,
+			expectedMessage: nodeMessageStoppedOnPreviousOS,
+		},
+		{
+			name: "only the newest failed pod decides the reason",
+			pods: []*corev1.Pod{
+				newTestNodeJobPod("p1", t0, nodeJobNoRetryExitCode, "stopped"),
+				newTestNodeJobPod("p2", t0.Add(time.Minute), 1, "later ordinary failure"),
+			},
+			expectedReason:  jobReason,
+			expectedMessage: "later ordinary failure",
+		},
+		{
+			name:            "pod gone after the fallback was shown: reason and cause kept",
+			currentReason:   nodeReasonStoppedOnPreviousOS,
+			currentMessage:  "E3M-UPGRADE-ROLLED-BACK: snapshot 4 failed its trial boot",
+			expectedReason:  nodeReasonStoppedOnPreviousOS,
+			expectedMessage: "E3M-UPGRADE-ROLLED-BACK: snapshot 4 failed its trial boot",
+		},
+		{
 			name:            "pod gone after the cause was shown: cause kept",
 			currentMessage:  "cannot reach the upgrade repository",
 			expectedReason:  jobReason,
@@ -161,7 +190,11 @@ func TestJobHandler_syncNodeJobFailed(t *testing.T) {
 			NodeUpgradeStatus(testNodeName, nodeStatePostDraining, "", "").Build()
 		if tc.currentMessage != "" {
 			// an earlier reconcile already showed the cause
-			setNodeUpgradeStatus(upgrade, testNodeName, StateFailed, tc.expectedReason, tc.currentMessage)
+			reason := tc.currentReason
+			if reason == "" {
+				reason = jobReason
+			}
+			setNodeUpgradeStatus(upgrade, testNodeName, StateFailed, reason, tc.currentMessage)
 		}
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
