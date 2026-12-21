@@ -14,6 +14,7 @@ package/harvester-webhook
 package/upgrade/upgrade-helper
 package/upgrade/addons
 package/upgrade/harvester-installer
+package/upgrade/elemental3ctl
 scripts/.version_env
 
 # port from installer

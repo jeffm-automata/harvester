@@ -1,4 +1,7 @@
+# Elemental 3 OS image: e3m-convert installs or upgrades a node to this tree (it runs elemental3ctl in a chroot of it)
+ARG E3M_OS_IMAGE=registry.suse.com/beta/uc/base-os-kernel-default:16.1-76.43
 FROM registry.opensuse.org/isv/rancher/harvester/os/v1.9/main/baseos:v1.9 as baseos
+FROM ${E3M_OS_IMAGE} as e3os
 FROM registry.suse.com/bci/bci-base:16.0
 
 ARG ARCH=amd64
@@ -54,3 +57,8 @@ COPY extra_manifests /usr/local/share/extra_manifests
 COPY migrations /usr/local/share/migrations
 COPY addons /usr/local/share/addons
 COPY upgrade-helper /usr/local/bin/
+# Moving nodes to Elemental 3: the OS tree, the Elemental 3 tool (a build input, like harvester-installer) and the
+# interim conversion script
+COPY --from=e3os / /usr/local/share/e3m/toolroot/
+COPY elemental3ctl /usr/local/bin/elemental3ctl
+COPY elemental3-interim/e3m-convert /usr/local/bin/e3m-convert

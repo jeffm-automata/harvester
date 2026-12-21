@@ -1,0 +1,2075 @@
+#!/bin/bash
+# ==== INTERIM: carried in the upgrade image until the Elemental 3 tool owns this logic ================================
+# e3m-convert moves one Harvester node to Elemental 3 (see the usage text below): it converts an Elemental 1 node in
+# place, or upgrades a node that already runs Elemental 3, with a trial boot and a fallback to the previous system.
+# It is carried here unchanged from the Elemental 3 migration project; the comments below refer to that project's work
+# items and test runs (C14, C27, L31, ...). This is not its final home: the project's plan (design/lab-to-product.md,
+# moves 4 and 7) moves its logic into the Elemental 3 tool (elemental3ctl: boot assessment with trial, confirm and
+# rollback; a "migrate" command for Elemental 1 disks), after which upgrade_node.sh calls the tool and this file is
+# deleted. Also interim: keeping the previous snapshot's kernel and initrd on the ESP under /e3m/prev (the prev_*
+# functions), which is moving into the tool as well.
+# Apart from this block, the file at the end of this branch is byte for byte the script that ran in the project's last
+# nested test. The lab-only fault switch ("lab-break") is added by a separate commit so that it can be dropped.
+# ======================================================================================================================
+# e3m-convert: convert ONE Harvester node from Elemental 1 to Elemental 3 in place. One entry point, named steps.
+# C27 version (2026-12-21): L31's l31.2 (lab/l31/fix/e3m-convert, sha256 627f72ba...) plus one change (marked "C27";
+# reports/C27.md, reports/C26.md (b)): the previous snapshot keeps its own kernel and initrd on the ESP. "upgrade"
+# copies them to /e3m/prev/<kver>-<hash>/ before elemental3ctl can rewrite the shared /<ID>/<kver>/ files (ESP space
+# checked first, also in upgrade-precheck), "upgrade-arm" points the previous snapshot's entry (and so the default
+# entry during the trial) at the copy when the tool changed the files, or drops the copy when they are identical, and
+# refuses (node stays on the previous snapshot, exit 3 with the reason) when no verified copy exists; confirm keeps
+# only the previous snapshot's copy, rollback and the next upgrade remove copies no entry loads. NOT RUN on a node.
+# C19 version (2026-12-18): C18's command plus one change after the nested run L12e (reports/L12E.md, section "SELinux";
+# changes marked "C19"; C18 stays in lab/c18): RKE2's binary keeps its SELinux label. The RKE2 installer that Rancher's
+# plan runs unpacks a new /opt/rke2/bin/rke2, which takes the label of its directory (bin_t); RKE2 started from it
+# runs as unconfined_service_t instead of container_runtime_t. A systemd drop-in for rke2-server/rke2-agent runs
+# restorecon over /opt/rke2 before every start of RKE2 (written by prepare for new conversions and by the new host
+# step label-rke2, which "job" runs on the new system and before every OS upgrade); status prints the label, the
+# policy's label, RKE2's domain and the drop-ins. NOT RUN on a node. lab/c19/README.md.
+# C18 version (2026-12-18): C16's command plus five corrections found by the nested run L12d-2 (reports/L12D.md,
+# findings 2, 3, 9 and "What remains" 1; changes marked "C18"; C16 stays in lab/c16, the run's fix in lab/l12d/c16fix):
+#   1. esp_newest_snapshot: the highest snapshot number of "entries=" (the 49e51d9 tool writes "active 1 2", oldest first)
+#   2. ntp_servers_from: "NTP = x" with spaces (what Harvester's yip writes) as well as "NTP=x"
+#   3. commit: grow SYSTEM's btrfs through a writable mount of it ("/" is a read-only snapshot)
+#   4. status: harvester.config's NTP servers under os.ntpservers (the key of the installed file)
+#   5. status: chrony.conf from /etc, else /usr/etc (SLES 16.1 ships only /usr/etc/chrony.conf)
+# NOT RUN on a node as C18 (fixes 1-3 ran on nodes as lab/l12d/c16fix; 4-5 never ran). lab/c18/README.md.
+# C16 version (2026-12-16): C15's command plus (changes marked "C16"; C14 and C15 stay in their directories):
+#   - a later OS upgrade of a node that ALREADY runs Elemental 3 (J-UPGRADE-11): "job" sees the release's OS name
+#     (E3M_TARGET_OS) differ from the host's and runs "elemental3ctl upgrade" with the OS tree the upgrade image
+#     carries, then a trial boot of the new snapshot with the previous one kept as the default entry
+#     (upgrade-precheck, stage-os, upgrade, upgrade-arm, upgrade-confirm, upgrade-rollback, clear-upgrade)
+#   - removal of COS_STATE after a confirmed conversion, SYSTEM grown into it: explicit, never automatic, behind an
+#     operator flag (commit-prepare, commit-check, commit, commit-revert; record-boot counts the boots in between)
+#   - time sync with the NTP servers the old OS applied; auditd enabled when the old OS had it and the image ships it;
+#     a refusal for nodes with multipathd enabled (Harvester external storage); carry-time repairs a converted node
+#   - status prints the probes L12d must collect (time, rancherd, multipathd, auditd, qemu-guest-agent, snapshots)
+# NOT RUN on a node (first run: L12d). lab/c16/README.md has the design and what is read, run or assumed.
+# C15 version (2026-12-16): C14's command plus the carry of rancher-system-agent (L12c-3 finding 12.6-5: the converted
+# nodes had the unit file but not its enablement, so Rancher could no longer apply plans). C15 changes are marked
+# "C15"; the C14 version stays in lab/c14/convert/e3m-convert. NOT RUN on a node (first run: L12d).
+# C14 (2026-12-15), code lane. NOT RUN on a node. It folds the lab scripts L12a ran:
+#   lab/harvester-migration/migration/10-repartition.sh   -> repartition (and precheck, the same checks, read-only)
+#   lab/harvester-migration/migration/20-prepare.sh       -> prepare (first half)
+#   lab/harvester-image-t65/migration/27-stage-host-extension.sh -> prepare (second half)
+#   the elemental3ctl call in lab/harvester-image-t65/migration/node-job.yaml.tpl -> install
+#   lab/harvester-migration/migration/40-handover.sh      -> handover
+#   lab/harvester-migration/migration/50-confirm.sh       -> confirm, and undo (UNDO=1)
+#   overlay-static/ and ensure-sysext.service              -> embedded below, byte for byte
+# Every deliberate difference is listed in lab/c14/README.md, section "Conversion command".
+#
+# Where it runs:
+#   - on the host as root (the trial watchdog's auto-confirm, a lab job through nsenter), or
+#   - in Harvester's privileged upgrade container (host / at $HOST_DIR, host PID namespace). Host steps then re-run
+#     this file in the host's namespaces with "nsenter -t 1 -m -u -i -n --", as L12a's node job did for its scripts;
+#     "install" runs in the container, in a chroot of the Elemental 3 OS image ($E3M_TOOLROOT).
+# No step needs SSH.
+set -euo pipefail
+umask 022     # L12a's node job ran every script with the container's umask 022 (20-prepare and 27 set it themselves)
+
+E3M=/usr/local/e3-migration            # staging dir on COS_PERSISTENT (survives reboots, both OSes see it)
+EFI_MIB=1024                           # Elemental 3 default ESP size
+SECTORS_PER_MIB=2048                   # 512-byte logical sectors
+STATE_BINDS="/etc/rancher /etc/cni /etc/iscsi /etc/nvme /opt /var/lib/rancher /var/lib/kubelet /var/lib/cni /var/lib/longhorn /var/lib/third-party"
+HOST_DIR="${HOST_DIR:-}"               # "" or "/" on the host; "/host" in Harvester's upgrade container
+E3M_RC_REBOOT=10                       # "job": the node is armed and must reboot now
+E3M_RC_FATAL=3                         # "job": do not retry (precheck refused, or the node came back on the old OS)
+# C15: units Rancher's installers put into the old OS's /etc/systemd/system (persisted there through
+# /usr/local/.state/etc-systemd.bind) besides RKE2's. prepare carries their files (as C14 did) AND their enablement;
+# carry-units repairs a node converted without it. RKE2's own unit keeps C14's handling (rke2-unit, break switch).
+CARRY_ENABLE_UNITS="rancher-system-agent.service"
+OLD_ETC_SYSTEMD=/usr/local/.state/etc-systemd.bind   # the old OS's /etc/systemd as the new system sees it
+# C16: units the old OS ran that the conversion enables only if the new image ships them (evidence: L12b baselines'
+# running services, lab/l12b/evidence/partA/baseline-n1.txt:363). qemu-guest-agent is not here: udev starts it where
+# a guest channel exists, and the image decides whether it ships it (lab/c16/README.md section 3).
+CARRY_IF_PRESENT="auditd.service"
+E3M_ESP="${E3M_ESP:-/boot}"            # C16: the ESP of the new system (deployment.yaml: mountPoint /boot)
+E3M_RC_UPGRADE_REFUSED=3               # C16: "job" exit code when the upgrade precheck refuses (as E3M_RC_FATAL)
+COMMIT_MIN_BOOTS=2                     # C16: boots of the new system through the COS_GRUB stub before "commit"
+COMMIT_STUB_MARK="# e3p C16 commit-prepare"
+RKE2_LABEL_DROPIN=e3m-c19-selinux-label.conf                 # C19: the drop-in's name in <unit>.d/
+RKE2_LABEL_UNITS="rke2-server.service rke2-agent.service"       # C19: the units it is written for (where the unit exists)
+tp() { echo "${E3M_TEST_ROOT:-}$1"; }  # C16: a host path; the offline tests point E3M_TEST_ROOT at a fake root
+
+die()  { echo "ERROR: $*" >&2; exit 1; }
+info() { echo "[$(date -u +%T)] $*"; }
+part_dev()   { blkid -L "$1" 2>/dev/null || true; }          # label -> /dev/xxx
+part_disk()  { echo "/dev/$(lsblk -no PKNAME "$1")"; }
+part_num()   { cat "/sys/class/block/$(basename "$1")/partition"; }
+part_start() { cat "/sys/class/block/$(basename "$1")/start"; }
+part_size()  { cat "/sys/class/block/$(basename "$1")/size"; }
+part_uuid()  { lsblk -no PARTUUID "$1"; }
+on_host()    { [ -z "$HOST_DIR" ] || [ "$HOST_DIR" = / ]; }
+hpath()      { if on_host; then echo "$1"; else echo "${HOST_DIR%/}$1"; fi; }   # a host path as seen from here
+
+usage() {
+  cat <<'USAGE'
+usage: e3m-convert <step> [options]
+  precheck [--facts FILE]   read-only: refuse anything but the layout the conversion expects (exit 1 = refused)
+  facts                     print the facts precheck evaluates (read-only)
+  repartition [--dry-run]   COS_RECOVERY -> EFI + SYSTEM; with EFI/SYSTEM present: re-create their filesystems (retry)
+  prepare                   deployment.yaml, overlay (node identity, units, host extension, /oem), config.sh, cmdline
+  install                   elemental3ctl install --existing-partitions (in the container; needs E3_IMAGE)
+  handover [grub|efi]       arm a one-shot boot of the new system; the old OS stays the default
+  run                       stage + repartition + prepare + install + handover (L12a's node job, without the reboot)
+  confirm [grub|efi]        on the new system after the trial passed: make it the default (old one stays selectable)
+  undo [grub|efi] [--reboot] on the new system: make the old OS the default again (and reboot)
+  status                    state file, host kind, the checks L12a's driver ran at confirm
+  carry-units               C15, on the new system: enable (and start) the units the old OS had enabled from
+                            CARRY_ENABLE_UNITS (rancher-system-agent), copying missing files from the old /etc/systemd
+  carry-time                C16, on the new system: apply the NTP servers the old OS used (chrony or timesyncd)
+  label-rke2                C19, on the new system: the drop-in that labels /opt/rke2 before every RKE2 start, and
+                            a restorecon of /opt/rke2 now (RKE2 runs in its domain from its next start)
+  upgrade-precheck [--facts FILE]  C16, read-only: may this Elemental 3 node be upgraded to the staged OS tree?
+  stage-os                  C16 (container): copy the upgrade image's OS tree to /usr/local/e3-migration/os-tree
+  upgrade                   C16: elemental3ctl upgrade to the staged tree (a new snapshot; the running one stays)
+  upgrade-arm               C16: previous snapshot = default boot entry, new snapshot = one-shot next entry, trial
+  upgrade-confirm           C16, on the new snapshot after its trial passed: make it the default entry again
+  upgrade-rollback [--reboot]  C16: make the previous snapshot the default again (entry and snapper default)
+  clear-upgrade             C16: allow a new upgrade attempt after a refused or rolled-back one
+  commit-prepare --rollback-window-closed  C16: the old boot loader on COS_GRUB boots the new system directly
+                            (no file of COS_STATE read); the old OS stops being the fallback; boots are counted
+  commit-check [--facts FILE] [--rollback-window-closed]  C16, read-only: may "commit" run?
+  commit --rollback-window-closed  C16: remove COS_STATE and grow SYSTEM into it (resumable; see README)
+  commit-revert             C16: undo commit-prepare (only before "commit" started)
+  record-boot               C16: record this boot (the e3m-boot-record unit runs the same logic)
+  reboot                    C16: reboot this (drained) node in 5 s (lab runs: no SSH)
+  clear                     allow a new attempt after a rolled-back or refused one (state -> cleared)
+  stage                     copy elemental3ctl and this file to /usr/local/e3-migration
+  job                       the step Harvester's upgrade_os calls (state machine; exit 0 done, 10 reboot, 3 fatal)
+  print-file <name>         print an embedded file (watchdog.sh, e3m-watchdog.service, ensure-sysext.service, config.sh)
+Environment: E3_IMAGE, SYSEXT_URL, SYSEXT_SHA256, E3M_ENFORCING (1), E3M_TRIAL_TIMEOUT (900),
+  E3M_HANDOVER_MODE (grub), E3M_TOOLROOT, E3M_TOOL, E3M_AUTO_CONFIRM (0), E3M_JOB_WAIT (trial timeout + 300), HOST_DIR,
+  C16: E3M_TARGET_OS (the release's "os"), E3M_UPGRADE_TREE (default E3M_TOOLROOT), E3M_UPGRADE_MARGIN_MIB (512)
+  L31: E3M_TRIAL_ROOT_WAIT (300). C27: E3M_ESP_SLACK_MIB (16), E3M_PREV_KEEP_OLDER (0)
+USAGE
+}
+
+# ==== embedded files (byte for byte as in the lab directories named in the header) ====================================
+emit_watchdog_sh() {
+cat <<'EOF'
+#!/bin/bash
+# T6.4 prototype: trial-boot watchdog of the migrated (Elemental 3) system.
+# The old GRUB was told to boot this system exactly once (next_entry). If the node is not
+# Ready within the timeout, reboot: the old GRUB then boots the untouched old OS again.
+# When the node is Ready, record that and stop; making this system the default is a separate,
+# explicit step (40-confirm.sh) in the prototype.
+[ -r /etc/e3m/env ] && . /etc/e3m/env
+TIMEOUT="${E3M_TRIAL_TIMEOUT:-900}"
+KUBECTL=/var/lib/rancher/rke2/bin/kubectl
+KCFG=/etc/rancher/rke2/rke2.yaml
+[ -r "$KCFG" ] || KCFG=/var/lib/rancher/rke2/agent/kubelet.kubeconfig   # agent nodes
+STAMP=/var/lib/e3m
+mkdir -p "$STAMP"
+log() { echo "e3m-watchdog: $*"; echo "e3m-watchdog: $*" > /dev/kmsg 2>/dev/null || true; }
+start=$(date +%s)
+log "trial boot, waiting up to ${TIMEOUT}s for node $(hostname) to become Ready"
+while [ $(( $(date +%s) - start )) -lt "$TIMEOUT" ]; do
+    if [ -x "$KUBECTL" ] && [ -r "$KCFG" ]; then
+        st=$("$KUBECTL" --kubeconfig "$KCFG" --request-timeout=10s get node "$(hostname)" \
+             -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.nodeInfo.bootID}' 2>/dev/null)
+        # Ready must be reported by the kubelet of THIS boot, not be the stale status of the old OS.
+        if [ "$st" = "True $(tr -d - < /proc/sys/kernel/random/boot_id)" ] || [ "$st" = "True $(cat /proc/sys/kernel/random/boot_id)" ]; then
+            log "node is Ready after $(( $(date +%s) - start ))s; trial boot passed"
+            date -u +%FT%TZ > "$STAMP/trial-passed"
+            exit 0
+        fi
+    fi
+    sleep 10
+done
+log "node not Ready after ${TIMEOUT}s; rebooting to fall back to the old OS"
+date -u +%FT%TZ > "$STAMP/trial-failed"
+sync
+systemctl reboot --force || echo b > /proc/sysrq-trigger
+EOF
+}
+
+emit_watchdog_service() {
+cat <<'EOF'
+[Unit]
+Description=T6.4 migration trial watchdog (falls back to the old OS if the node is not Ready)
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+ConditionPathExists=!/var/lib/e3m/trial-passed
+
+[Service]
+Type=simple
+ExecStart=/etc/e3m/watchdog.sh
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+emit_ensure_sysext_service() {
+cat <<'EOF'
+[Unit]
+Description=Reload systemd units provided by sysexts
+BindsTo=systemd-sysext.service
+After=systemd-sysext.service
+DefaultDependencies=no
+# Keep in sync with systemd-sysext.service
+ConditionDirectoryNotEmpty=|/etc/extensions
+ConditionDirectoryNotEmpty=|/run/extensions
+ConditionDirectoryNotEmpty=|/var/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/local/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/lib/extensions
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl daemon-reload
+ExecStart=/usr/bin/systemctl restart --no-block sockets.target timers.target multi-user.target
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+emit_config_sh() {
+cat <<'HOOK'
+#!/bin/bash
+# Runs chrooted in the freshly installed Elemental 3 snapshot (elemental3ctl --config).
+set -ex
+# mount points for the adopted partitions and binds
+# (/oem cannot be created here: the snapshot is already read-only when the hook runs)
+mkdir -p /var/lib/harvester/defaultdisk /var/lib/e3m/oem
+while read -r src dst rest; do
+    case "$src" in /usr/local/.state/*) mkdir -p "$dst" ;; esac
+done < /etc/e3m/fstab.add
+cat /etc/e3m/fstab.add >> /etc/fstab
+cat /etc/fstab
+chmod 444 /etc/machine-id; chmod 644 /etc/hostname /etc/hosts
+chmod 700 /root/.ssh; chown -R root:root /root/.ssh /etc/ssh /etc/NetworkManager
+chmod 600 /etc/ssh/ssh_host_*_key /etc/NetworkManager/system-connections/* 2>/dev/null || true
+systemctl enable sshd.service NetworkManager.service e3m-watchdog.service
+systemctl enable "$(cat /etc/e3m/rke2-unit)"
+# C15: the other units the old OS had enabled (prepare lists them; rancher-system-agent)
+if [ -s /etc/e3m/carry-enable ]; then
+    xargs -r systemctl enable < /etc/e3m/carry-enable
+fi
+# C16: the NTP servers the old OS applied (prepare: /etc/e3m/ntp-servers; Harvester's yip stage wrote them for
+# systemd-timesyncd, and yip stages are inert here), with the time service this image ships
+if [ -s /etc/e3m/ntp-servers ]; then
+    if [ -f /usr/lib/systemd/system/chronyd.service ]; then
+        mkdir -p /etc/chrony.d
+        sed -e 's/^/server /' -e 's/$/ iburst/' /etc/e3m/ntp-servers > /etc/chrony.d/e3m-ntp.conf
+        systemctl enable chronyd.service
+        if [ -f /usr/lib/systemd/system/chrony-wait.service ]; then systemctl enable chrony-wait.service; fi
+    else
+        mkdir -p /etc/systemd/timesyncd.conf.d
+        printf '[Time]\nNTP=%s\n' "$(paste -sd' ' /etc/e3m/ntp-servers)" > /etc/systemd/timesyncd.conf.d/e3m-ntp.conf
+        systemctl enable systemd-timesyncd.service systemd-time-wait-sync.service
+    fi
+fi
+# C16: units the old OS had enabled that this image ships (prepare: /etc/e3m/carry-if-present; auditd)
+if [ -s /etc/e3m/carry-if-present ]; then
+    while read -r u; do
+        if [ -f "/usr/lib/systemd/system/$u" ]; then systemctl enable "$u"; fi
+    done < /etc/e3m/carry-if-present
+fi
+grub2-editenv /boot/grubenv set timeout=3
+HOOK
+}
+
+# New in C14, only written when E3M_AUTO_CONFIRM=1 (the fallback flow, see lab/c14/README.md): confirm by the node itself
+# once the unchanged watchdog has written trial-passed.
+emit_autoconfirm_units() {  # <dir>
+cat > "$1/e3m-autoconfirm.path" <<'EOF'
+[Unit]
+Description=C14 migration: confirm the new system once the trial boot passed
+
+[Path]
+PathExists=/var/lib/e3m/trial-passed
+
+[Install]
+WantedBy=multi-user.target
+EOF
+cat > "$1/e3m-autoconfirm.service" <<'EOF'
+[Unit]
+Description=C14 migration: confirm the new system (make it the boot default)
+ConditionPathExists=!/var/lib/e3m/confirmed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/e3-migration/bin/e3m-convert confirm
+ExecStart=/usr/bin/touch /var/lib/e3m/confirmed
+EOF
+}
+
+# ==== facts and precheck (10-repartition.sh's preflight, made testable) =================================================
+# facts_gather prints key=value lines; precheck_eval judges them. repartition uses the same two functions, so the
+# read-only precheck and the destructive step cannot disagree.
+facts_gather() {
+  local rec state efi sys disk
+  rec=$(part_dev COS_RECOVERY); state=$(part_dev COS_STATE); efi=$(part_dev EFI); sys=$(part_dev SYSTEM)
+  echo "efi_booted=$([ -d /sys/firmware/efi ] && echo 1 || echo 0)"
+  echo "rec_dev=$rec"; echo "state_dev=$state"; echo "efi_dev=$efi"; echo "system_dev=$sys"
+  echo "oem_dev=$(part_dev COS_OEM)"; echo "persistent_dev=$(part_dev COS_PERSISTENT)"
+  echo "cmdline_recovery=$(grep -q "cos-img/filename=/cOS/recovery.img" /proc/cmdline && echo 1 || echo 0)"
+  # C16: Harvester enables multipathd only for external storage (pkg/installer/config/cos.go setupExternalStorage)
+  echo "multipathd_enabled=$(systemctl is-enabled multipathd.service 2>/dev/null || true)"
+  if [ -n "$rec" ] && [ -n "$state" ]; then
+    disk=$(part_disk "$rec")
+    echo "rec_disk=$disk"; echo "state_disk=$(part_disk "$state")"
+    echo "pttype=$(blkid -o value -s PTTYPE "$disk" || true)"
+    echo "lbs=$(cat "/sys/class/block/$(basename "$disk")/queue/logical_block_size")"
+    echo "rec_mounted=$(findmnt -S "$rec" >/dev/null && echo 1 || echo 0)"
+    echo "rec_num=$(part_num "$rec")"; echo "rec_start=$(part_start "$rec")"; echo "rec_size=$(part_size "$rec")"
+    echo "state_start=$(part_start "$state")"
+  fi
+  [ -n "$efi" ] && echo "efi_mounted=$(findmnt -S "$efi" >/dev/null && echo 1 || echo 0)"
+  [ -n "$sys" ] && echo "system_mounted=$(findmnt -S "$sys" >/dev/null && echo 1 || echo 0)"
+  local t missing=""
+  for t in sgdisk sfdisk partx wipefs mkfs.vfat mkfs.btrfs udevadm blkid lsblk findmnt grub2-editenv systemd-escape curl sha256sum; do
+    command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+  done
+  echo "tools_missing=${missing# }"
+}
+
+# precheck_eval <facts-file>: prints "mode=first|retry" and one "FAIL ..." line per refusal; returns 1 on any refusal.
+# The first eleven refusals are 10-repartition.sh's, in its order and wording; the last two are new (README).
+precheck_eval() {
+  local f="$1" fails=0 k v
+  local efi_booted="" rec_dev="" state_dev="" efi_dev="" system_dev="" oem_dev="" persistent_dev="" cmdline_recovery=""
+  # shellcheck disable=SC2034  # rec_num is a fact repartition reads; it is accepted here, not judged
+  local rec_disk="" state_disk="" pttype="" lbs="" rec_mounted="" rec_num="" rec_start="" rec_size="" state_start=""
+  local efi_mounted="" system_mounted="" tools_missing="" multipathd_enabled=""   # C16: multipathd_enabled
+  while IFS='=' read -r k v; do
+    case "$k" in
+      efi_booted|rec_dev|state_dev|efi_dev|system_dev|oem_dev|persistent_dev|cmdline_recovery|rec_disk|state_disk|pttype|lbs|\
+      rec_mounted|rec_num|rec_start|rec_size|state_start|efi_mounted|system_mounted|tools_missing|\
+      multipathd_enabled) printf -v "$k" '%s' "$v" ;;   # C16: multipathd_enabled
+      ''|'#'*) ;;
+      *) echo "FAIL unknown fact '$k'"; fails=1 ;;
+    esac
+  done < "$f"
+  no() { echo "FAIL $*"; fails=1; }
+  if [ -n "$efi_dev" ] || [ -n "$system_dev" ]; then
+    echo "mode=retry"
+    { [ -n "$efi_dev" ] && [ -n "$system_dev" ]; } || no "EFI/SYSTEM not found, nothing to reformat"
+    [ "${efi_mounted:-0}" = 1 ] && no "$efi_dev is mounted"
+    [ "${system_mounted:-0}" = 1 ] && no "$system_dev is mounted"
+  else
+    echo "mode=first"
+    [ "$efi_booted" = 1 ] || no "not booted in UEFI mode"
+    if [ -z "$rec_dev" ] || [ -z "$state_dev" ]; then
+      no "COS_RECOVERY or COS_STATE not found"
+    else
+      [ "$state_disk" = "$rec_disk" ] || no "COS_RECOVERY and COS_STATE are on different disks"
+      [ "$pttype" = gpt ] || no "$rec_disk is not GPT"
+      [ "$lbs" = 512 ] || no "only 512-byte logical sectors handled"
+      [ "$rec_mounted" = 1 ] && no "COS_RECOVERY is mounted"
+      [ "$cmdline_recovery" = 1 ] && no "booted from the recovery image"
+      if [[ "$rec_start" =~ ^[0-9]+$ && "$rec_size" =~ ^[0-9]+$ && "$state_start" =~ ^[0-9]+$ ]]; then
+        [ $((rec_start + rec_size)) -eq "$state_start" ] || no "COS_STATE does not directly follow COS_RECOVERY"
+        [ "$rec_size" -eq $((8192 * SECTORS_PER_MIB)) ] || no "COS_RECOVERY is not 8192 MiB ($rec_size sectors)"
+      else
+        no "partition start/size of COS_RECOVERY or COS_STATE unreadable"
+      fi
+    fi
+  fi
+  { [ -n "$oem_dev" ] && [ -n "$persistent_dev" ]; } || no "COS_OEM or COS_PERSISTENT not found"
+  [ -z "$tools_missing" ] || no "tools missing on the host: $tools_missing"
+  # C16: the new system boots with multipath=off and nothing carries multipath's configuration (README section 3)
+  case "$multipathd_enabled" in enabled*) no "multipathd is enabled (Harvester external storage); the conversion does not carry multipath" ;; esac
+  return $fails
+}
+
+# plan_layout <rec_start> <rec_size>: the sector plan of 10-repartition.sh (EFI_START EFI_END SYS_START SYS_END)
+plan_layout() {
+  local s=$1 n=$2 efi_end
+  efi_end=$((s + EFI_MIB * SECTORS_PER_MIB - 1))
+  echo "$s $efi_end $((efi_end + 1)) $((s + n - 1))"
+}
+
+facts_get() { sed -n "s/^$1=//p" "$2" | tail -1; }
+
+# C15: unit_enabled_in <etc-systemd-dir> <unit>: true if <unit> is enabled by a symlink in that /etc/systemd (any
+# .wants/ or .requires/ directory of system/). The same test on the old host (/etc/systemd) and on the new system
+# (OLD_ETC_SYSTEMD), so prepare and carry-units cannot disagree. No systemctl: it must also work on a directory.
+unit_enabled_in() {
+  local d
+  for d in "$1"/system/*.wants "$1"/system/*.requires; do
+    [ -L "$d/$2" ] && return 0
+  done
+  return 1
+}
+
+# C15: carry_list <etc-systemd-dir> [old-unit-state-file]: the units of CARRY_ENABLE_UNITS whose unit file is in that
+# /etc/systemd and that the old OS had enabled: a symlink there, or "<name> enabled" in prepare's record of
+# "systemctl is-enabled" on the old OS (manifest/old-unit-state.txt, written by C14 and C15). One per line.
+carry_list() {
+  local u
+  for u in $CARRY_ENABLE_UNITS; do
+    [ -f "$1/system/$u" ] || continue
+    if unit_enabled_in "$1" "$u" || { [ -n "${2:-}" ] && grep -qx "${u%.service} enabled" "$2" 2>/dev/null; }; then echo "$u"; fi
+  done
+  return 0
+}
+
+# C16: ntp_servers_from <etc-systemd-dir>: the NTP servers systemd-timesyncd's configuration there names, one per line.
+# timesyncd.conf, then timesyncd.conf.d/*.conf in name order; the last "NTP=" assignment wins and an empty one clears
+# the list (systemd's rule for list settings in drop-ins is "append", but Harvester writes one value; README 3).
+# On the old OS, Harvester's yip stage writes these servers at every boot (cos.go: TimeSyncd["NTP"]), into
+# /etc/systemd, which is persisted (the bind on COS_PERSISTENT), so the new system reads the same files there.
+ntp_servers_from() {
+  local f line v=""
+  for f in "$1/timesyncd.conf" "$1"/timesyncd.conf.d/*.conf; do
+    [ -f "$f" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      # C18 (fix 2): Harvester's yip writes "NTP = <servers>" (spaces around "="; L12d-2 [run]); systemd accepts both
+      case "$line" in NTP=*|NTP[[:space:]]*=*) v="${line#*=}"; v="${v#"${v%%[![:space:]]*}"}" ;; esac
+    done < "$f"
+  done
+  for line in $v; do echo "$line"; done
+  return 0
+}
+
+# C16: carry_if_present_list <old-enabled-units-file>: the units of CARRY_IF_PRESENT the old OS had enabled
+carry_if_present_list() {
+  local u
+  for u in $CARRY_IF_PRESENT; do grep -qx "$u" "$1" 2>/dev/null && echo "$u"; done
+  return 0
+}
+
+step_facts() { facts_gather; }
+
+step_precheck() {
+  local ff="" tmp rc=0
+  if [ "${1:-}" = --facts ]; then ff="${2:?--facts FILE}"; fi
+  if [ -z "$ff" ]; then tmp=$(mktemp); facts_gather > "$tmp"; ff=$tmp; fi
+  precheck_eval "$ff" || rc=1
+  [ -z "${tmp:-}" ] || rm -f "$tmp"
+  [ $rc = 0 ] && echo "PRECHECK PASS" || echo "PRECHECK REFUSED"
+  return $rc
+}
+
+# ==== repartition (10-repartition.sh) =====================================================================================
+step_repartition() {
+  local dry=0 ff mode
+  [ "${1:-}" = --dry-run ] && dry=1
+  ff=$(mktemp); facts_gather > "$ff"
+  if ! precheck_eval "$ff" > "$ff.out"; then cat "$ff.out" >&2; rm -f "$ff" "$ff.out"; die "precheck refused the layout"; fi
+  mode=$(sed -n 's/^mode=//p' "$ff.out")
+  if [ "$mode" = retry ]; then
+    EFI_DEV=$(facts_get efi_dev "$ff"); SYS_DEV=$(facts_get system_dev "$ff"); rm -f "$ff" "$ff.out"
+    info "re-creating filesystems on $EFI_DEV (EFI) and $SYS_DEV (SYSTEM)"
+    [ "$dry" = 0 ] || { info "DRY_RUN=1, nothing changed"; return 0; }
+    wipefs -a "$EFI_DEV" "$SYS_DEV" >/dev/null
+    mkfs.vfat -F 32 -n EFI "$EFI_DEV"; mkfs.btrfs -f -L SYSTEM "$SYS_DEV"; udevadm settle
+    return 0
+  fi
+  local REC DISK REC_NUM REC_START REC_SIZE EFI_START EFI_END SYS_START SYS_END SYS_NUM EFI_DEV SYS_DEV
+  REC=$(facts_get rec_dev "$ff"); DISK=$(facts_get rec_disk "$ff")
+  REC_NUM=$(facts_get rec_num "$ff"); REC_START=$(facts_get rec_start "$ff"); REC_SIZE=$(facts_get rec_size "$ff")
+  rm -f "$ff" "$ff.out"
+  read -r EFI_START EFI_END SYS_START SYS_END < <(plan_layout "$REC_START" "$REC_SIZE")
+  info "disk $DISK: replace partition $REC_NUM (COS_RECOVERY, sectors $REC_START-$SYS_END) with"
+  info "  EFI    sectors $EFI_START-$EFI_END ($EFI_MIB MiB, type ef00)"
+  info "  SYSTEM sectors $SYS_START-$SYS_END ($(( (SYS_END - SYS_START + 1) / SECTORS_PER_MIB )) MiB, type 8304 root-x86-64)"
+  [ "$dry" = 0 ] || { info "DRY_RUN=1, nothing changed"; return 0; }
+
+  # ---- save a manifest of the old layout
+  mkdir -p "$E3M/manifest"
+  sgdisk --backup="$E3M/manifest/gpt-before.bin" "$DISK" >/dev/null
+  sfdisk -d "$DISK" > "$E3M/manifest/sfdisk-before.txt"
+  lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS "$DISK" > "$E3M/manifest/lsblk-before.txt"
+  cp -a /oem "$E3M/manifest/oem-before"
+
+  # ---- repartition
+  wipefs -a "$REC" >/dev/null                       # drop the COS_RECOVERY signature first
+  sgdisk --delete="$REC_NUM" \
+         --new="$REC_NUM:$EFI_START:$EFI_END" --typecode="$REC_NUM:ef00" --change-name="$REC_NUM:EFI" \
+         "$DISK"
+  SYS_NUM=$(sgdisk -p "$DISK" | awk '$1 ~ /^[0-9]+$/ {n=$1>n?$1:n} END {print n+1}')
+  sgdisk --new="$SYS_NUM:$SYS_START:$SYS_END" --typecode="$SYS_NUM:8304" --change-name="$SYS_NUM:SYSTEM" "$DISK"
+  # Other partitions of this disk are mounted, so a full re-read (BLKRRPART) is refused;
+  # partx updates the kernel one partition at a time.
+  partx -u "$DISK"; udevadm settle
+  EFI_DEV=$(lsblk -lnpo NAME,PARTLABEL "$DISK" | awk '$2=="EFI"{print $1}')
+  SYS_DEV=$(lsblk -lnpo NAME,PARTLABEL "$DISK" | awk '$2=="SYSTEM"{print $1}')
+  [ -b "$EFI_DEV" ] && [ -b "$SYS_DEV" ] || die "new partitions did not appear"
+  [ "$(part_start "$EFI_DEV")" -eq "$EFI_START" ] && [ "$(part_start "$SYS_DEV")" -eq "$SYS_START" ] || die "kernel partition view does not match the plan"
+  wipefs -a "$EFI_DEV" "$SYS_DEV" >/dev/null
+  mkfs.vfat -F 32 -n EFI "$EFI_DEV"
+  mkfs.btrfs -f -L SYSTEM "$SYS_DEV"
+  udevadm settle
+  lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL,PARTUUID,MOUNTPOINTS "$DISK" | tee "$E3M/manifest/lsblk-after-repartition.txt"
+  info "done: EFI=$EFI_DEV SYSTEM=$SYS_DEV"
+}
+
+# ==== prepare (20-prepare.sh + 27-stage-host-extension.sh) ===============================================================
+# render_deployment <disk> <efi-partuuid> <system-partuuid>: 20-prepare's description with 27's /oem volume already in.
+render_deployment() {
+cat <<YAML
+disks:
+- target: $1
+  partitions:
+  - label: EFI
+    role: efi
+    fileSystem: vfat
+    mountPoint: /boot
+    size: $EFI_MIB
+    uuid: $2
+    mountOpts: ['defaults', 'x-systemd.automount']
+  - label: SYSTEM
+    role: system
+    fileSystem: btrfs
+    mountPoint: /
+    size: 0
+    uuid: $3
+    mountOpts: ['ro=vfs']
+    rwVolumes:
+    - {path: /var, noCopyOnWrite: true, mountOpts: ['x-initrd.mount']}
+    - {path: /root, mountOpts: ['x-initrd.mount']}
+    - {path: /etc, snapshotted: true, mountOpts: ['x-initrd.mount']}
+    - {path: /srv, mountOpts: ['x-initrd.mount']}
+    - {path: /home, mountOpts: ['x-initrd.mount']}
+    - {path: /oem}
+YAML
+}
+
+# render_cmdline <enforcing 0|1>: 20-prepare's line, after 27's enforcing switch
+render_cmdline() {
+  echo "console=tty1 enforcing=$1 audit=1 net.ifnames=1 multipath=off intel_iommu=on amd_iommu=on iommu=pt rd.emergency=reboot rd.shell=0 panic=10 systemd.crash_reboot systemd.crash_shell=0"
+}
+
+# render_relabel_unit: 27's e3m-relabel-adopted.service with its TREES and MOUNTPOINTS expanded
+render_relabel_unit() {
+  local TREES="/opt/rke2 /opt/cni /opt/rancher-system-agent /etc/rancher /etc/cni /etc/iscsi /etc/nvme /var/lib/rancher /var/lib/kubelet /var/lib/cni"
+  local MOUNTPOINTS="/usr/local /usr/local/.state /var/lib/e3m/oem /var/lib/harvester/defaultdisk /var/lib/longhorn"
+cat <<UNIT
+[Unit]
+Description=T6.5 migration: label adopted state for this SELinux policy (once)
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target rke2-server.service rke2-agent.service rancher-system-agent.service iscsid.socket iscsid.service
+ConditionPathExists=!/var/lib/e3m/relabel-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# mount-point directories of the adopted partitions themselves, not their content
+ExecStart=-/usr/sbin/restorecon -F -i $MOUNTPOINTS
+ExecStart=/usr/sbin/restorecon -R -F -x -i $TREES
+ExecStart=/usr/bin/mkdir -p /var/lib/e3m
+ExecStart=/usr/bin/touch /var/lib/e3m/relabel-done
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+}
+
+# render_fstab_add <state-dir>: the bind lines of the persisted state directories that exist below <state-dir>
+render_fstab_add() {
+  local p n
+  for p in $STATE_BINDS; do
+    n=$(echo "${p#/}" | tr / -)
+    [ -d "$1/$n.bind" ] && echo "/usr/local/.state/$n.bind $p none bind,x-systemd.requires-mounts-for=/usr/local 0 0"
+  done
+  return 0
+}
+
+# C15: prepare_carry <old /etc/systemd> <overlay> <old-unit-state file>: what C15 adds to prepare's unit copy. The
+# EnvironmentFile rancher-system-agent's install.sh writes next to its unit (proxies, PATH fallback; C14 did not copy
+# it), and the list of carried units the old OS had enabled, for config.sh.
+prepare_carry() {
+  local u
+  for u in rke2-server.service rke2-agent.service rancher-system-agent.service; do
+    [ -f "$1/system/${u%.service}.env" ] && cp -a "$1/system/${u%.service}.env" "$2/etc/systemd/system/"
+  done
+  carry_list "$1" "$3" > "$2/etc/e3m/carry-enable"
+  return 0
+}
+
+mount_unit() {  # <overlay> <where> <partuuid> <requires|wants>
+    local O="$1" where="$2" uuid="$3" dep="$4" unit
+    unit="$(systemd-escape --path --suffix=mount "$where")"
+    cat > "$O/etc/systemd/system/$unit" <<UNIT
+[Unit]
+Description=T6.4 migration: adopted partition at $where
+Before=local-fs.target
+
+[Mount]
+What=/dev/disk/by-partuuid/$uuid
+Where=$where
+Type=ext4
+Options=defaults
+UNIT
+    mkdir -p "$O/etc/systemd/system/local-fs.target.$dep"
+    ln -sf "../$unit" "$O/etc/systemd/system/local-fs.target.$dep/$unit"
+}
+
+step_prepare() {
+  local E3M_TRIAL_TIMEOUT="${E3M_TRIAL_TIMEOUT:-900}" E3M_ENFORCING="${E3M_ENFORCING:-1}"
+  local EFI_DEV SYS_DEV DISK O S LH RKE2_UNIT d u f
+  : "${SYSEXT_URL:?SYSEXT_URL (http/https URL of harvester-host.raw) is not set}" "${SYSEXT_SHA256:?SYSEXT_SHA256 is not set}"
+  EFI_DEV=$(part_dev EFI); SYS_DEV=$(part_dev SYSTEM)
+  [ -n "$EFI_DEV" ] && [ -n "$SYS_DEV" ] || die "EFI/SYSTEM partitions not found; run repartition first"
+  DISK=$(part_disk "$SYS_DEV")
+  mkdir -p "$E3M/manifest"; rm -rf "$E3M/overlay"; O="$E3M/overlay"; mkdir -p "$O"
+
+  # ---- install description. /usr/local and /opt are NOT subvolumes (20-prepare.sh says why); /oem is (27).
+  render_deployment "$DISK" "$(part_uuid "$EFI_DEV")" "$(part_uuid "$SYS_DEV")" > "$E3M/deployment.yaml"
+  # ---- kernel command line (27: enforcing=1 unless E3M_ENFORCING=0)
+  if [ "$E3M_ENFORCING" = 1 ]; then render_cmdline 1; else render_cmdline 0; fi > "$E3M/cmdline"
+
+  # ---- overlay: node identity (20-prepare.sh)
+  mkdir -p "$O/etc/e3m" "$O/etc/systemd/system"
+  emit_watchdog_sh > "$O/etc/e3m/watchdog.sh"; chmod 755 "$O/etc/e3m/watchdog.sh"
+  emit_watchdog_service > "$O/etc/systemd/system/e3m-watchdog.service"; chmod 644 "$O/etc/systemd/system/e3m-watchdog.service"
+  mkdir -p "$O/etc/ssh/sshd_config.d" "$O/root/.ssh" "$O/etc/NetworkManager" "$O/etc/systemd/system" "$O/etc/e3m"
+  hostname > "$O/etc/hostname"
+  cat /etc/machine-id > "$O/etc/machine-id"; chmod 444 "$O/etc/machine-id"   # must be world-readable: dbus-broker (user messagebus) reads it
+  cp -a /etc/ssh/ssh_host_*key* "$O/etc/ssh/"
+  echo "PermitRootLogin prohibit-password" > "$O/etc/ssh/sshd_config.d/10-e3m.conf"
+  cat /home/rancher/.ssh/authorized_keys > "$O/root/.ssh/authorized_keys"; chmod 700 "$O/root/.ssh"; chmod 600 "$O/root/.ssh/authorized_keys"
+  for d in system-connections conf.d dispatcher.d; do
+      [ -d "/etc/NetworkManager/$d" ] && cp -a "/etc/NetworkManager/$d" "$O/etc/NetworkManager/"
+  done
+  for d in sysctl.d modules-load.d modprobe.d; do
+      [ -d "/etc/$d" ] && { mkdir -p "$O/etc/$d"; cp -a "/etc/$d/." "$O/etc/$d/"; }
+  done
+  cp -a /etc/resolv.conf "$O/etc/e3m/resolv.conf.old" 2>/dev/null || true
+  cp -a /etc/hosts "$O/etc/hosts"
+  for u in rke2-server.service rke2-agent.service rancher-system-agent.service; do
+      [ -f "/etc/systemd/system/$u" ] && cp -a "/etc/systemd/system/$u" "$O/etc/systemd/system/"
+      [ -d "/etc/systemd/system/$u.d" ] && cp -a "/etc/systemd/system/$u.d" "$O/etc/systemd/system/"
+  done
+  # C19: the label drop-in for the RKE2 unit(s) just copied (step_label_rke2 says why)
+  info "C19 RKE2 label drop-in: $(install_rke2_label_dropins "$O/etc/systemd/system")"
+  for f in /etc/default/rke2-server /etc/sysconfig/rke2-server /etc/default/rke2-agent /etc/sysconfig/rke2-agent; do
+      [ -f "$f" ] && { mkdir -p "$O$(dirname "$f")"; cp -a "$f" "$O$f"; }
+  done
+  systemctl is-enabled rke2-server.service rke2-agent.service rancher-system-agent.service rancherd.service 2>/dev/null \
+      | paste -d' ' <(printf '%s\n' rke2-server rke2-agent rancher-system-agent rancherd) - > "$E3M/manifest/old-unit-state.txt" || true
+  # C15: the units' .env files and which carried units the old OS had enabled (config.sh enables them)
+  prepare_carry /etc/systemd "$O" "$E3M/manifest/old-unit-state.txt"
+  info "units enabled as on the old OS (besides RKE2): $(tr '\n' ' ' < "$O/etc/e3m/carry-enable")"
+  # C15: every unit the old OS had enabled, for status to compare on the new system (evidence only)
+  systemctl list-unit-files --state=enabled --no-legend --no-pager 2>/dev/null | awk '{print $1}' | LC_ALL=C sort \
+      > "$E3M/manifest/old-enabled-units.txt" || true
+  # C16: the NTP servers the old OS applied, and the units of CARRY_IF_PRESENT it had enabled (config.sh uses both)
+  ntp_servers_from /etc/systemd > "$O/etc/e3m/ntp-servers"
+  carry_if_present_list "$E3M/manifest/old-enabled-units.txt" > "$O/etc/e3m/carry-if-present"
+  info "NTP servers carried: $(paste -sd' ' "$O/etc/e3m/ntp-servers")"; info "enabled if the image ships them: $(paste -sd' ' "$O/etc/e3m/carry-if-present")"
+
+  # ---- adopted partitions (mount units, not fstab: 20-prepare.sh says why) and state binds
+  mount_unit "$O" /var/lib/e3m/oem "$(part_uuid "$(part_dev COS_OEM)")" wants   # the image has no /oem and / is read-only
+  mount_unit "$O" /usr/local "$(part_uuid "$(part_dev COS_PERSISTENT)")" requires
+  LH=$(part_dev HARV_LH_DEFAULT)
+  [ -n "$LH" ] && mount_unit "$O" /var/lib/harvester/defaultdisk "$(part_uuid "$LH")" requires
+  echo /var/lib/e3m/oem > "$O/etc/e3m/oem-mountpoint"
+  render_fstab_add /usr/local/.state > "$O/etc/e3m/fstab.add"
+
+  RKE2_UNIT=rke2-server.service
+  systemctl is-enabled --quiet rke2-server.service 2>/dev/null || { systemctl is-enabled --quiet rke2-agent.service 2>/dev/null && RKE2_UNIT=rke2-agent.service; }
+  echo "$RKE2_UNIT" > "$O/etc/e3m/rke2-unit"
+  echo "E3M_TRIAL_TIMEOUT=$E3M_TRIAL_TIMEOUT" > "$O/etc/e3m/env"
+
+  # ---- post-install hook (verbatim)
+  emit_config_sh > "$E3M/config.sh"; chmod +x "$E3M/config.sh"
+  info "prepared $E3M:"; ls -la "$E3M"; cat "$E3M/deployment.yaml" "$O/etc/e3m/fstab.add" "$E3M/cmdline"
+
+  # ---- 27: host extension, ensure-sysext.service, /oem content, SELinux relabel unit
+  [ ! -e "$O/var/lib/extensions/harv-compat" ] || die "the borrowed sysext of T6.4 is present in the overlay; refusing"
+  mkdir -p "$O/var/lib/extensions"
+  curl -fsS --retry 3 -o "$O/var/lib/extensions/harvester-host.raw" "$SYSEXT_URL"
+  echo "$SYSEXT_SHA256  $O/var/lib/extensions/harvester-host.raw" | sha256sum -c -
+  chmod 644 "$O/var/lib/extensions/harvester-host.raw"
+  S="$O/etc/systemd/system"; mkdir -p "$S/sysinit.target.wants"
+  emit_ensure_sysext_service > "$S/ensure-sysext.service"; chmod 644 "$S/ensure-sysext.service"
+  ln -sf ../ensure-sysext.service "$S/sysinit.target.wants/ensure-sysext.service"
+  mkdir -p "$O/oem"
+  for f in /oem/harvester.config /oem/*.yaml; do [ -f "$f" ] && cp -p "$f" "$O/oem/"; done
+  chmod 700 "$O/oem"; ls -la "$O/oem"
+  render_relabel_unit > "$S/e3m-relabel-adopted.service"
+  ln -sf ../e3m-relabel-adopted.service "$S/sysinit.target.wants/e3m-relabel-adopted.service"
+  # ---- new in C14: only for the fallback flow (README): the node confirms itself after the trial passed
+  if [ "${E3M_AUTO_CONFIRM:-0}" = 1 ]; then
+    emit_autoconfirm_units "$S"; mkdir -p "$S/multi-user.target.wants"
+    ln -sf ../e3m-autoconfirm.path "$S/multi-user.target.wants/e3m-autoconfirm.path"
+    info "auto-confirm after the trial boot: on"
+  fi
+  info "kernel command line: $(cat "$E3M/cmdline")"
+  info "host extension and /oem staged (no file of the old OS's /usr was copied)"
+}
+
+# ==== install (the elemental3ctl call of node-job.yaml.tpl) ==============================================================
+install_cmd() {  # the command line L12a's node job ran, unchanged
+  echo "/e3m/elemental3ctl --debug install --existing-partitions --description /e3m/deployment.yaml --os-image oci://$1 --overlay dir:///e3m/overlay --config /e3m/config.sh --cmdline \"\$(cat /e3m/cmdline)\" > /e3m/install.log 2>&1"
+}
+
+step_install() {
+  local root="${E3M_TOOLROOT:-}" e3m_here
+  : "${E3_IMAGE:?E3_IMAGE (the Elemental 3 OS image) is not set}"
+  e3m_here=$(hpath "$E3M")
+  [ -x "$e3m_here/elemental3ctl" ] || die "$e3m_here/elemental3ctl missing (run stage)"
+  [ -f "$e3m_here/deployment.yaml" ] || die "run prepare first"
+  local inner; inner="$(install_cmd "$E3_IMAGE") || { tail -30 /e3m/install.log; exit 1; }; grep -E 'Using existing|Installation complete' /e3m/install.log"
+  if [ -z "$root" ] || [ "$root" = / ]; then
+    # L12a's form: this container IS the Elemental 3 OS image and /e3m is the staging dir (hostPath mount)
+    [ "$(cd /e3m 2>/dev/null && pwd -P)" = "$(cd "$e3m_here" && pwd -P)" ] || die "/e3m is not the staging dir; set E3M_TOOLROOT"
+    bash -c "set -euo pipefail; $inner"
+    return
+  fi
+  [ -x "$root/usr/bin/bash" ] || [ -x "$root/bin/bash" ] || die "E3M_TOOLROOT=$root is not an OS tree"
+  local hd="${HOST_DIR%/}"
+  # A private mount namespace: every mount made here and by the tool vanishes when the step ends.
+  # shellcheck disable=SC2016  # the script below gets its values as arguments
+  unshare -m --propagation private bash -euo pipefail -c '
+    root=$1; hd=$2; e3m=$3; inner=$4
+    mkdir -p "$root/e3m" "$root/proc" "$root/sys" "$root/dev" "$root/run/udev"
+    mount -t proc proc "$root/proc"
+    mount --rbind /sys "$root/sys"
+    mount --rbind "$hd/dev" "$root/dev"                       # the host devtmpfs: new partitions appear (L12a: hostPath /dev)
+    mount --bind "$hd/run/udev" "$root/run/udev"; mount -o remount,bind,ro "$root/run/udev"
+    mount --bind "$e3m" "$root/e3m"
+    # the node resolver, as the L12a pod had (dnsPolicy Default); the image may ship resolv.conf as a dangling symlink
+    if [ -e "$hd/etc/resolv.conf" ]; then rm -f "$root/etc/resolv.conf"; touch "$root/etc/resolv.conf"; mount --bind "$hd/etc/resolv.conf" "$root/etc/resolv.conf"; fi
+    chroot "$root" /bin/bash -c "set -euo pipefail; $inner"
+  ' e3m-install "$root" "$hd" "$e3m_here" "$inner"
+}
+
+# ==== handover (40-handover.sh) ===========================================================================================
+emit_grubcustom_entry() {
+cat <<'G'
+menuentry "Elemental 3 (T6.4 migration trial)" --id e3m {
+  search --no-floppy --label --set=e3esp EFI
+  chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi
+}
+G
+}
+
+step_handover() {
+  local MODE="${1:-${E3M_HANDOVER_MODE:-grub}}" EFI_DEV STATE_MNT=/run/initramfs/cos-state DISK NUM ORDER ID
+  EFI_DEV=$(part_dev EFI); [ -n "$EFI_DEV" ] || die "new ESP not found"
+  case "$MODE" in
+  grub)
+      if ! grep -q -- '--id e3m ' "$STATE_MNT/grubcustom" 2>/dev/null; then
+          mount -o remount,rw "$STATE_MNT"
+          emit_grubcustom_entry >> "$STATE_MNT/grubcustom"
+          mount -o remount,ro "$STATE_MNT"
+      fi
+      grub2-editenv /oem/grubenv set next_entry=e3m
+      grub2-editenv /oem/grubenv list
+      ;;
+  efi)
+      DISK=$(part_disk "$EFI_DEV"); NUM=$(part_num "$EFI_DEV")
+      ORDER=$(efibootmgr | sed -n 's/^BootOrder: //p')
+      # C14: "efibootmgr | grep -q" under pipefail can fail by SIGPIPE although grep matched (shellcheck SC2337),
+      # which would create a second entry; 40-handover.sh had the pipe (its efi mode never ran in L12a).
+      grep -q ' elemental3-trial' < <(efibootmgr) || efibootmgr -q -c -d "$DISK" -p "$NUM" -L elemental3-trial -l '\EFI\ELEMENTAL\bootx64.efi'
+      ID=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\? elemental3-trial.*/\1/p' | head -1)
+      efibootmgr -q -o "$ORDER"        # creating an entry puts it first; restore the old order
+      efibootmgr -q -n "$ID"           # one-shot
+      efibootmgr
+      ;;
+  *) die "MODE must be grub or efi" ;;
+  esac
+  info "one-shot boot into Elemental 3 armed ($MODE)"
+}
+
+# ==== confirm / undo (50-confirm.sh) ======================================================================================
+confirm_or_undo() {  # <undo 0|1> <mode>
+  local UNDO="$1" MODE="$2" OEM ID REST
+  [ "${UNDO:-0}" = 1 ] || [ -f /var/lib/e3m/trial-passed ] || { echo "trial boot has not passed" >&2; exit 1; }
+  case "$MODE" in
+  grub)
+      OEM=$(cat /etc/e3m/oem-mountpoint)
+      mountpoint -q "$OEM" || { echo "COS_OEM not mounted at $OEM" >&2; exit 1; }
+      if [ "${UNDO:-0}" = 1 ]; then grub2-editenv "$OEM/grubenv" unset saved_entry
+      else grub2-editenv "$OEM/grubenv" set saved_entry=e3m; fi
+      grub2-editenv "$OEM/grubenv" list ;;
+  efi)
+      ID=$(efibootmgr | sed -n 's/^Boot\([0-9A-F]\{4\}\)\*\? elemental3-trial.*/\1/p' | head -1)
+      [ -n "$ID" ] || { echo "no elemental3-trial boot entry" >&2; exit 1; }
+      REST=$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -v "^$ID$" | paste -sd,)
+      if [ "${UNDO:-0}" = 1 ]; then efibootmgr -q -o "$REST"; else efibootmgr -q -o "$ID,$REST"; fi
+      efibootmgr | grep -E "BootOrder|elemental" ;;
+  *) die "MODE must be grub or efi" ;;
+  esac
+}
+
+step_confirm() { confirm_or_undo 0 "${1:-${E3M_HANDOVER_MODE:-grub}}"; state_set phase confirmed; }
+
+step_undo() {
+  local mode="${E3M_HANDOVER_MODE:-grub}" reboot=0 a
+  for a in "$@"; do case "$a" in grub|efi) mode=$a ;; --reboot) reboot=1 ;; *) die "undo: unknown argument '$a'" ;; esac; done
+  [ "$(host_kind)" = elemental3 ] || die "undo runs on the new system; this host is $(host_kind)"
+  # C16: after commit-prepare the old boot loader no longer reads COS_STATE; after commit the old OS is gone
+  case "$(state_get commit_phase)" in
+    prepared) die "commit-prepare is in place: run commit-revert first" ;;
+    removing|gpt-written|done) die "commit removed the old OS (commit state $(state_get commit_phase)); there is nothing to go back to" ;;
+  esac
+  confirm_or_undo 1 "$mode"
+  state_set phase undone
+  if [ "$reboot" = 1 ]; then systemd-run --on-active=5 systemctl reboot; info "reboot in 5 s (to the old OS)"; fi
+}
+
+# ==== state, host kind, status ============================================================================================
+host_kind() {  # elemental1 | elemental3 | unknown, from the kernel command line (global, also in a container)
+  local c; c=$(cat "${E3M_CMDLINE_FILE:-/proc/cmdline}")
+  case " $c " in
+    *" cos-img/filename="*) echo elemental1 ;;
+    *" root=LABEL=SYSTEM "*|*" rootflags=subvol=@/.snapshots/"*) echo elemental3 ;;
+    *) echo unknown ;;
+  esac
+}
+boot_id() { cat "${E3M_BOOTID_FILE:-/proc/sys/kernel/random/boot_id}"; }
+state_file() { echo "$(hpath "$E3M")/state"; }
+state_get() { local f; f=$(state_file); [ -f "$f" ] && sed -n "s/^$1=//p" "$f" | tail -1 || true; }
+state_set() {  # <key> <value>: rewrite one key, keep the others, stamp the time
+  local f t; f=$(state_file); mkdir -p "$(dirname "$f")"; t=$(mktemp "$f.XXXXXX")
+  { [ -f "$f" ] && grep -v -e "^$1=" -e '^since=' "$f" || true; echo "$1=$2"; echo "since=$(date -u +%FT%TZ)"; } > "$t"
+  mv -f "$t" "$f"
+}
+
+step_status() {
+  echo "host=$(hostname) kind=$(host_kind) boot_id=$(boot_id)"
+  echo "--- state ($(state_file))"; cat "$(state_file)" 2>/dev/null || echo "(none)"
+  if [ "$(host_kind)" = elemental3 ]; then
+    echo "trial-passed=$(cat /var/lib/e3m/trial-passed 2>/dev/null || echo -) trial-failed=$(cat /var/lib/e3m/trial-failed 2>/dev/null || echo -)"
+    # the checks L12a's driver ran over SSH at confirm (migrate-node.sh)
+    systemctl is-active NetworkManager rke2-server iscsid.socket ensure-sysext systemd-sysext | tr "\n" " "; systemctl --failed --no-legend | wc -l
+    # shellcheck disable=SC2009  # the line L12a ran, unchanged
+    echo "selinux=$(getenforce) cmdline=$(grep -o "enforcing=[01]" /proc/cmdline) relabel=$(systemctl is-active e3m-relabel-adopted) rke2-domain=$(ps -eZ | grep " rke2$" | cut -d: -f3) yq=$(yq --version 2>&1 | grep -o "v[0-9.]*")"
+    systemd-sysext status --no-pager | tail -3; ls /var/lib/extensions; findmnt -no SOURCE,FSTYPE /oem; ls /oem
+    # C15: the carried units, and every unit the old OS had enabled that is not enabled here (evidence, no judgement)
+    for u in $CARRY_ENABLE_UNITS; do echo "carried $u: $(systemctl is-enabled "$u" 2>&1) $(systemctl is-active "$u" 2>&1)"; done
+    # the old list: prepare's record (C15), else the links in the old /etc/systemd (a node converted by C14)
+    local oldl src=""
+    oldl=$(mktemp)
+    if [ -s "$E3M/manifest/old-enabled-units.txt" ]; then cp "$E3M/manifest/old-enabled-units.txt" "$oldl"; src="prepare's record"
+    elif [ -d "$OLD_ETC_SYSTEMD/system" ]; then
+      find "$OLD_ETC_SYSTEMD/system" -mindepth 2 -maxdepth 2 -type l \( -path '*.wants/*' -o -path '*.requires/*' \) -printf '%f\n' | LC_ALL=C sort -u > "$oldl"
+      src="links in $OLD_ETC_SYSTEMD"
+    fi
+    if [ -n "$src" ]; then
+      echo "enabled on the old OS ($src), not enabled here: $(LC_ALL=C comm -23 "$oldl" \
+        <(systemctl list-unit-files --state=enabled --no-legend --no-pager | awk '{print $1}' | LC_ALL=C sort) | tr '\n' ' ')"
+    fi
+    rm -f "$oldl"
+    grub2-editenv "$(cat /etc/e3m/oem-mountpoint)/grubenv" list 2>/dev/null | grep -E 'saved_entry|next_entry' || true
+    status_c16    # C16
+    status_c19    # C19
+  else
+    lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL 2>/dev/null | grep -E 'COS_|EFI|SYSTEM|HARV' || true
+    grub2-editenv /oem/grubenv list 2>/dev/null | grep -E 'saved_entry|next_entry' || true
+  fi
+  return 0
+}
+
+# C15: carry-units, on the new system. Idempotent. For each unit of CARRY_ENABLE_UNITS that the OLD OS had enabled
+# (its /etc/systemd, still on COS_PERSISTENT): copy the unit, drop-in and .env files that are missing here, enable it,
+# start it if it is not running (restart it if a file was added while it ran). A node converted by the C15 prepare
+# already has all of it; then only "enabled, active" is printed.
+step_carry_units() {
+  # E3M_TEST_ROOT: empty on a node; the offline tests point it at a fake root
+  local old="${E3M_TEST_ROOT:-}$OLD_ETC_SYSTEMD" here="${E3M_TEST_ROOT:-}/etc/systemd/system" u b added units=""
+  [ "$(host_kind)" = elemental3 ] || die "carry-units runs on the new system; this host is $(host_kind)"
+  [ -d "$old/system" ] || die "the old OS's /etc/systemd is not at $old (COS_PERSISTENT not mounted?)"
+  units=$(carry_list "$old" "$E3M/manifest/old-unit-state.txt")
+  [ -n "$units" ] || { info "carry-units: none of '$CARRY_ENABLE_UNITS' was enabled on the old OS; nothing to do"; return 0; }
+  for u in $units; do
+    b=${u%.service}; added=0
+    [ -f "$here/$u" ] || { cp -a "$old/system/$u" "$here/"; added=1; }
+    if [ -d "$old/system/$u.d" ] && [ ! -d "$here/$u.d" ]; then cp -a "$old/system/$u.d" "$here/"; added=1; fi
+    if [ -f "$old/system/$b.env" ] && [ ! -f "$here/$b.env" ]; then cp -a "$old/system/$b.env" "$here/"; added=1; fi
+    if [ "$added" = 1 ] && command -v restorecon >/dev/null; then restorecon -RF "$here/$u" "$here/$u.d" "$here/$b.env" 2>/dev/null || true; fi
+    systemctl daemon-reload
+    systemctl enable "$u"
+    if ! systemctl is-active --quiet "$u"; then systemctl start "$u"
+    elif [ "$added" = 1 ]; then systemctl restart "$u"; fi
+    info "carry-units: $u $(systemctl is-enabled "$u" 2>&1), $(systemctl is-active "$u" 2>&1)$([ "$added" = 1 ] && echo ' (files copied from the old OS)')"
+    systemctl is-enabled --quiet "$u" || die "$u is not enabled"
+  done
+}
+
+step_clear() { state_set phase cleared; info "state cleared; a new attempt converts again"; }
+
+# ==== C16: OS name, snapshots, ESP boot entries ===========================================================================
+# Facts of the Elemental 3 boot loader the tool writes (work/C16/elemental, agent/REBASE-41-e3p @ 45a8228; the upgrade
+# code is the same in L12b's 49e51d9, lab/c16/README.md section 1.1): the ESP's grubenv lists "entries" ("active", then
+# the snapshots newest first, pkg/bootloader/grub.go updateBootEntries); each entry is a grubenv-format file
+# loader/entries/<id> with its cmdline, whose rootflags name the snapshot (pkg/transaction/snapper_upgrade_helper.go
+# GenerateKernelCmdline); the menu's default is entry 0 = "active" and next_entry is a one-shot choice
+# (pkg/bootloader/grubtemplates/grub.cfg lines 14-24).
+host_os_name() {  # PRETTY_NAME of the host (from the container too)
+  local f="${E3M_OS_RELEASE_FILE:-$(hpath /etc/os-release)}"
+  # shellcheck disable=SC1090  # an os-release file
+  ( set +u; PRETTY_NAME=""; . "$f" 2>/dev/null || true; echo "$PRETTY_NAME" )
+}
+tree_os_name() {  # <os-tree>: PRETTY_NAME of an unpacked OS image
+  local f
+  for f in "$1/usr/lib/os-release" "$1/etc/os-release"; do
+    # shellcheck disable=SC1090  # an os-release file
+    [ -f "$f" ] && { ( set +u; PRETTY_NAME=""; . "$f" 2>/dev/null || true; echo "$PRETTY_NAME" ); return 0; }
+  done
+  return 0
+}
+snapshot_of_cmdline() { sed -n 's|.*rootflags=subvol=@/\.snapshots/\([0-9][0-9]*\)/snapshot.*|\1|p'; }
+booted_snapshot() { snapshot_of_cmdline < "${E3M_CMDLINE_FILE:-/proc/cmdline}"; }
+esp_dir() { tp "$E3M_ESP"; }
+esp_entries() { grub2-editenv "$(esp_dir)/grubenv" list 2>/dev/null | sed -n 's/^entries=//p'; }
+# C18 (fix 1): the highest snapshot number among the entries. The 49e51d9 tool wrote "entries=active 1 2" (oldest first,
+# L12d-2 [run]); C16 took the first number (lab/c16/README.md 1.1 read grub.go as newest-first). Order-independent.
+esp_newest_snapshot() { local e n=""; for e in $(esp_entries); do [[ "$e" =~ ^[0-9]+$ ]] && { [ -z "$n" ] || [ "$e" -gt "$n" ]; } && n=$e; done; [ -n "$n" ] && echo "$n"; return 0; }
+entry_snapshot() { [ -f "$1" ] || return 0; grub2-editenv "$1" list 2>/dev/null | sed -n 's/^cmdline=//p' | snapshot_of_cmdline; }
+
+# ==== C16: carry-time (new system; the hook does the same at conversion) ==================================================
+# ==== C19: RKE2's SELinux label (lab/c19/README.md section 1) =============================================================
+# Seen [run, L12e]: after the conversion's one-shot relabel, /opt/rke2/bin/rke2 is container_runtime_exec_t and RKE2 runs
+# as container_runtime_t. Every Rancher plan that re-runs the RKE2 installer (system-agent-installer-rke2's run.sh ->
+# install.sh: "tar xzf" into /opt/rke2) unlinks the binary and writes a new file with the same content and mtime; a new
+# file takes the type of its directory (/opt/rke2/bin: bin_t). install.sh's own do_restorecon_tar did not correct it
+# on the converted nodes (why is not known; lab/c19/README.md section 1.3). The next start of RKE2 from a bin_t file
+# makes no domain transition: RKE2 runs as unconfined_service_t. The drop-in below labels /opt/rke2 right before every
+# start (boot, plan restart, manual restart), whoever wrote the file and whatever changed its label. "-": a failed
+# restorecon never keeps RKE2 from starting. No Rancher dependency: it is a unit drop-in.
+emit_rke2_label_dropin() {
+cat <<'EOF'
+# e3p C19 (e3m-convert label-rke2): label RKE2's files before every start of RKE2. Rancher's RKE2 installer unpacks a
+# new /opt/rke2/bin/rke2 that takes its directory's label (bin_t); RKE2 started from it runs as unconfined_service_t.
+[Service]
+ExecStartPre=-/usr/sbin/restorecon -R -i /opt/rke2
+EOF
+}
+
+# install_rke2_label_dropins <dir with the units>: write the drop-in for each unit of RKE2_LABEL_UNITS whose unit file
+# is in <dir>, unless it is there already with this content. Prints "<unit>:written|present ..." or "no RKE2 unit".
+install_rke2_label_dropins() {
+  local dir="$1" u f out=""
+  for u in $RKE2_LABEL_UNITS; do
+    [ -f "$dir/$u" ] || continue
+    f="$dir/$u.d/$RKE2_LABEL_DROPIN"
+    if cmp -s <(emit_rke2_label_dropin) "$f"; then out="$out $u:present"; continue; fi
+    mkdir -p "$dir/$u.d"; emit_rke2_label_dropin > "$f"; chmod 644 "$f"; out="$out $u:written"
+  done
+  echo "${out# }" | grep . || echo "no RKE2 unit in $dir"
+}
+
+file_type()   { local c; c=$(stat -c %C "$1" 2>/dev/null) && [ "${c:-?}" != "?" ] && echo "$c" | cut -d: -f3 || echo -; }   # C19
+policy_type() { local c; c=$(matchpathcon -n "$1" 2>/dev/null) && echo "$c" | cut -d: -f3 || echo -; }                     # C19
+rke2_domain() { local d; d=$(ps -e -o label=,comm= 2>/dev/null | awk '$2 == "rke2" {split($1, a, ":"); print a[3]; exit}'); echo "${d:--}"; }  # C19
+
+# label-rke2 (C19), on the new system. Idempotent; never restarts RKE2. Writes the drop-in into the RUNNING system's
+# /etc: the tool's 3-way merge carries a file created in /etc into the next snapshot (as with the upgrade watchdog,
+# [run] L12d-2, L12e), so "job" runs it before every OS upgrade and the trial boot starts RKE2 labelled.
+step_label_rke2() {
+  local here res lbl dom
+  [ "$(host_kind)" = elemental3 ] || die "label-rke2 runs on the new system; this host is $(host_kind)"
+  here="$(tp /etc/systemd/system)"
+  res=$(install_rke2_label_dropins "$here")
+  case " $res " in *:written*) systemctl daemon-reload ;; esac
+  if ! command -v restorecon >/dev/null; then info "label-rke2: restorecon not found; nothing labelled now"
+  elif [ -d "$(tp /opt/rke2)" ]; then restorecon -R -i "$(tp /opt/rke2)" || info "label-rke2: restorecon of /opt/rke2 failed"; fi
+  lbl=$(file_type "$(tp /opt/rke2/bin/rke2)"); dom=$(rke2_domain)
+  info "label-rke2: drop-in $res; /opt/rke2/bin/rke2 $lbl (policy $(policy_type /opt/rke2/bin/rke2)); rke2 runs as $dom"
+  if [ "$dom" = unconfined_service_t ]; then info "E3M-LABEL-NOTE: RKE2 was started from a mislabelled binary; it runs as container_runtime_t from its next start (the upgrade's reboot, or a restart of the drained node)"; fi
+  return 0
+}
+
+status_c19() {  # C19
+  local u d=""
+  for u in $RKE2_LABEL_UNITS; do
+    if [ -f "$(tp "/etc/systemd/system/$u")" ]; then d="$d $u:$([ -f "$(tp "/etc/systemd/system/$u.d/$RKE2_LABEL_DROPIN")" ] && echo present || echo absent)"; fi
+  done
+  echo "c19 rke2-label: file=$(file_type "$(tp /opt/rke2/bin/rke2)") policy=$(policy_type /opt/rke2/bin/rke2) domain=$(rke2_domain) dropin=${d# }"
+}
+
+step_carry_time() {
+  local servers conf new changed=0
+  [ "$(host_kind)" = elemental3 ] || die "carry-time runs on the new system; this host is $(host_kind)"
+  servers=$(ntp_servers_from "$(tp "$OLD_ETC_SYSTEMD")")
+  if [ -z "$servers" ]; then info "carry-time: the old OS named no NTP servers ($OLD_ETC_SYSTEMD/timesyncd.conf[.d]); nothing to do"; return 0; fi
+  mkdir -p "$(tp /etc/e3m)"; printf '%s\n' "$servers" > "$(tp /etc/e3m/ntp-servers)"
+  if [ -f "$(tp /usr/lib/systemd/system/chronyd.service)" ]; then
+    conf="$(tp /etc/chrony.d)/e3m-ntp.conf"; mkdir -p "$(dirname "$conf")"
+    new=$(sed -e 's/^/server /' -e 's/$/ iburst/' <<< "$servers")
+    [ "$(cat "$conf" 2>/dev/null)" = "$new" ] || { printf '%s\n' "$new" > "$conf"; changed=1; }
+    systemctl enable chronyd.service
+    if [ -f "$(tp /usr/lib/systemd/system/chrony-wait.service)" ]; then systemctl enable chrony-wait.service; fi
+    if [ "$changed" = 1 ] || ! systemctl is-active --quiet chronyd.service; then systemctl restart chronyd.service; fi
+    info "carry-time: chronyd, servers $(paste -sd' ' <<< "$servers") ($([ "$changed" = 1 ] && echo written || echo unchanged))"
+  else
+    conf="$(tp /etc/systemd/timesyncd.conf.d)/e3m-ntp.conf"; mkdir -p "$(dirname "$conf")"
+    new=$(printf '[Time]\nNTP=%s' "$(paste -sd' ' <<< "$servers")")
+    [ "$(cat "$conf" 2>/dev/null)" = "$new" ] || { printf '%s\n' "$new" > "$conf"; changed=1; }
+    systemctl enable systemd-timesyncd.service systemd-time-wait-sync.service
+    if [ "$changed" = 1 ] || ! systemctl is-active --quiet systemd-timesyncd.service; then systemctl restart systemd-timesyncd.service; fi
+    info "carry-time: systemd-timesyncd, servers $(paste -sd' ' <<< "$servers") ($([ "$changed" = 1 ] && echo written || echo unchanged))"
+  fi
+}
+
+# ==== C16: status probes (evidence L12d must collect; lab/c16/README.md section 3) =======================================
+u_en() { local s; s=$(systemctl is-enabled "$1" 2>/dev/null | head -1); echo "${s:-absent}"; }
+u_ac() { local s; s=$(systemctl is-active "$1" 2>/dev/null | head -1); echo "${s:-unknown}"; }
+old_unit_enabled() {  # <unit>: enabled | not-enabled | - (no record)
+  local l="$E3M/manifest/old-enabled-units.txt"
+  if [ -s "$l" ]; then grep -qx "$1" "$l" && echo enabled || echo not-enabled
+  elif [ -d "$(tp "$OLD_ETC_SYSTEMD")/system" ]; then unit_enabled_in "$(tp "$OLD_ETC_SYSTEMD")" "$1" && echo enabled || echo not-enabled
+  else echo -; fi
+}
+# C18 (fix 4): the NTP servers of harvester.config, comma-separated. The installed file names the key os.ntpservers
+# (L12d-2 [run]: "- 0.suse.pool.ntp.org" under it); C16 read only os.ntp_servers / os.ntpServers and printed nothing.
+hc_ntp_servers() { yq '(.os.ntpservers // .os.ntp_servers // .os.ntpServers // []) | join(",")' "$1" 2>/dev/null || echo -; }
+# C18 (fix 5): chrony's main file as the host has it: /etc/chrony.conf if present, else the vendor /usr/etc/chrony.conf
+chrony_conf() { local f; for f in /etc/chrony.conf /usr/etc/chrony.conf; do [ -f "$(tp "$f")" ] && { tp "$f"; return 0; }; done; echo none; }
+status_c16() {
+  local u hc; hc=$(tp /oem/harvester.config)
+  echo "c16 time: chronyd=$(u_en chronyd.service)/$(u_ac chronyd.service) timesyncd=$(u_en systemd-timesyncd.service)/$(u_ac systemd-timesyncd.service) ntp-carried=$(paste -sd, "$(tp /etc/e3m/ntp-servers)" 2>/dev/null || echo -) old-os-ntp=$(ntp_servers_from "$(tp "$OLD_ETC_SYSTEMD")" | paste -sd,) synchronized=$(timedatectl show -p NTPSynchronized --value 2>/dev/null || echo -)"
+  # C18 (fix 5): SLES 16.1 has no /etc/chrony.conf, only /usr/etc/chrony.conf (L12d-2 [run], n2-chrony-probe.txt)
+  echo "c16 chrony.conf: $(grep -hE '^(include|confdir|sourcedir|pool|server) ' "$(chrony_conf)" 2>/dev/null | paste -sd';')"
+  echo "c18 chrony.conf-file: $(chrony_conf)"
+  echo "c16 chronyc sources:"; { chronyc -n sources 2>/dev/null || true; } | head -12
+  # only these two keys of harvester.config are printed: the file also holds the cluster token and passwords
+  # C18 (fix 4): the servers through hc_ntp_servers (os.ntpservers first)
+  echo "c16 harvester.config: ntp_servers=$(hc_ntp_servers "$hc") externalstorage=$(yq '.os.externalstorage.enabled // false' "$hc" 2>/dev/null || echo -)"
+  for u in rancherd.service multipathd.service auditd.service qemu-guest-agent.service chronyd.service systemd-timesyncd.service; do
+    echo "c16 unit $u: here=$(u_en "$u")/$(u_ac "$u") old-os=$(old_unit_enabled "$u")"
+  done
+  echo "c16 rancherd: binary=$(command -v rancherd || echo missing) state-dir=$([ -d "$(tp /var/lib/rancher/rancherd)" ] && echo present || echo absent)"
+  echo "c16 snapshots: booted=$(booted_snapshot) default-entry=$(entry_snapshot "$(esp_dir)/loader/entries/active") entries=$(esp_entries | tr ' ' ,) next_entry=$(grub2-editenv "$(esp_dir)/grubenv" list 2>/dev/null | sed -n 's/^next_entry=//p')"
+  echo "c16 os: running='$(host_os_name)' upgrade=$(state_get upg_phase) id=$(state_get upg_id) from=$(state_get upg_from) target='$(state_get upg_target)'"
+  echo "c16 commit: state=$(state_get commit_phase) boots-since-prepare=$(boots_since_prepare)"
+  echo "c16 system: $(btrfs filesystem usage -b / 2>/dev/null | awk '/Device size:/ {s=int($3/1048576)} /Free \(estimated\)/ {f=int($3/1048576)} END {printf "size_mib=%s free_mib=%s", s, f}')"
+  echo "c16 disk: $(lsblk -lno NAME,SIZE,LABEL "$(part_disk "$(part_dev SYSTEM)" 2>/dev/null)" 2>/dev/null | awk 'NR > 1 {printf "%s%s:%s:%s", (n++ ? " " : ""), $1, $2, $3}')"
+  return 0
+}
+
+# ==== C16: upgrade of a node that runs Elemental 3 (J-UPGRADE-11) ==========================================================
+# The tool's own behaviour (read, lab/c16/README.md 1.1): "elemental3ctl upgrade --os-image <src>" runs on the host,
+# reads /etc/elemental/deployment.yaml, makes a new snapshot from the image, merges /etc, writes the ESP entries and
+# then commits (the new snapshot becomes snapper's default and the "active" entry). A failure before the commit
+# deletes the new snapshot; the ESP entries it already wrote stay (see step_upgrade). The previous snapshot keeps its
+# own entry. There is no rollback command and no automatic fallback: the trial below is ours.
+upgrade_facts_gather() {
+  local t="$E3M/os-tree" t_ok=0 missing="" x
+  [ -d "$t/usr" ] && t_ok=1
+  echo "kind=$(host_kind)"; echo "conv_phase=$(state_get phase)"
+  echo "trial_passed=$([ -f "$(tp /var/lib/e3m/trial-passed)" ] && echo 1 || echo 0)"
+  echo "upg_phase=$(state_get upg_phase)"; echo "booted=$(booted_snapshot)"
+  echo "active_entry=$(entry_snapshot "$(esp_dir)/loader/entries/active")"; echo "entries=$(esp_entries)"
+  echo "tool=$([ -x "$E3M/elemental3ctl" ] && echo 1 || echo 0)"
+  echo "current_os=$(host_os_name)"; echo "target_os=${E3M_TARGET_OS:-}"
+  echo "tree_os=$([ "$t_ok" = 1 ] && tree_os_name "$t")"
+  echo "free_mib=$(btrfs filesystem usage -b / 2>/dev/null | awk '/Free \(estimated\)/ {print int($3 / 1048576); exit}')"
+  echo "need_mib=$([ "$t_ok" = 1 ] && du -sm "$t" 2>/dev/null | cut -f1)"
+  for x in snapper btrfs grub2-editenv rsync; do command -v "$x" >/dev/null 2>&1 || missing="$missing $x"; done
+  echo "tools_missing=${missing# }"
+  prev_space_facts   # C27
+}
+
+upgrade_eval() {  # <facts-file>: one "FAIL ..." line per refusal; returns 1 on any
+  local f="$1" fails=0 k v m="${E3M_UPGRADE_MARGIN_MIB:-512}"
+  local kind="" conv_phase="" trial_passed="" upg_phase="" booted="" active_entry="" entries="" tool="" current_os=""
+  local target_os="" tree_os="" free_mib="" need_mib="" tools_missing=""
+  local prev_entry_ok="" prev_linux="" prev_initrd="" esp_free_mib="" esp_copy_mib="" esp_tool_mib=""   # C27
+  while IFS='=' read -r k v; do
+    case "$k" in
+      kind|conv_phase|trial_passed|upg_phase|booted|active_entry|entries|tool|current_os|target_os|tree_os|free_mib|need_mib|\
+      tools_missing) printf -v "$k" '%s' "$v" ;;
+      prev_entry_ok|prev_linux|prev_initrd|esp_free_mib|esp_copy_mib|esp_tool_mib) printf -v "$k" '%s' "$v" ;;   # C27
+      ''|'#'*) ;;
+      *) echo "FAIL unknown fact '$k'"; fails=1 ;;
+    esac
+  done < "$f"
+  no() { echo "FAIL $*"; fails=1; }
+  [ "$kind" = elemental3 ] || no "this host does not run Elemental 3 (kind '$kind')"
+  [ "$conv_phase" = confirmed ] || no "the conversion of this node is not confirmed (state '$conv_phase')"
+  [ "$trial_passed" = 1 ] || no "the conversion's trial boot has not passed"
+  case "$upg_phase" in ""|done|cleared) ;; *) no "upgrade state is '$upg_phase' (clear-upgrade after upgrade-rollback for a new attempt)" ;; esac
+  [[ "$booted" =~ ^[0-9]+$ ]] || no "cannot tell the booted snapshot from the kernel command line"
+  [ "$active_entry" = "$booted" ] || no "the node does not run its default boot entry (booted snapshot '$booted', default entry '$active_entry')"
+  case " $entries " in *" $booted "*) ;; *) no "snapshot '$booted' has no entry in the ESP's grubenv (entries '$entries')" ;; esac
+  [ "$tool" = 1 ] || no "elemental3ctl is not staged (stage)"
+  [ -n "$tree_os" ] || no "no OS tree staged (stage-os)"
+  if [ -n "$tree_os" ]; then
+    [ -z "$target_os" ] || [ "$tree_os" = "$target_os" ] || no "the staged OS tree is '$tree_os'; the release names '$target_os'"
+    [ "$tree_os" != "$current_os" ] || no "the staged OS tree has the running OS's name '$current_os': Harvester could not tell an upgraded node from the others"
+  fi
+  if [[ "$free_mib" =~ ^[0-9]+$ && "$need_mib" =~ ^[0-9]+$ ]]; then
+    [ "$free_mib" -ge $((need_mib + m)) ] || no "SYSTEM has $free_mib MiB free; the OS tree is $need_mib MiB (+ $m MiB margin)"
+  else no "free space of SYSTEM or size of the OS tree unreadable"; fi
+  # C27: the previous snapshot's kernel and initrd are copied on the ESP before the tool runs (prev_stage)
+  [ "$prev_entry_ok" = 1 ] || no "the entry of snapshot '$booted' names no kernel and initrd present on the ESP (linux '$prev_linux', initrd '$prev_initrd'); cannot keep a copy for the fallback"
+  if [[ "$esp_free_mib" =~ ^[0-9]+$ && "$esp_copy_mib" =~ ^[0-9]+$ && "$esp_tool_mib" =~ ^[0-9]+$ ]]; then
+    [ "$esp_free_mib" -ge $((esp_copy_mib + esp_tool_mib + E3M_ESP_SLACK_MIB)) ] || no "the ESP has $esp_free_mib MiB free; keeping snapshot $booted's kernel and initrd needs $esp_copy_mib MiB, the tool's own write up to $esp_tool_mib MiB, + $E3M_ESP_SLACK_MIB MiB margin"
+  elif [ "$prev_entry_ok" = 1 ]; then no "free space of the ESP or the size of the kernel and initrd unreadable"; fi
+  [ -z "$tools_missing" ] || no "tools missing on the host: $tools_missing"
+  return $fails
+}
+
+step_upgrade_precheck() {
+  local ff="" tmp="" rc=0
+  if [ "${1:-}" = --facts ]; then ff="${2:?--facts FILE}"; fi
+  if [ -z "$ff" ]; then tmp=$(mktemp); upgrade_facts_gather > "$tmp"; ff=$tmp; fi
+  upgrade_eval "$ff" || rc=1
+  [ -z "$tmp" ] || rm -f "$tmp"
+  [ $rc = 0 ] && echo "UPGRADE PRECHECK PASS" || echo "UPGRADE PRECHECK REFUSED"
+  return $rc
+}
+
+# stage-os: the OS tree the upgrade image carries (C14's Dockerfile: the release's OS image at E3M_TOOLROOT) to
+# COS_PERSISTENT, so that the tool can read it on the host as dir:// (no registry needed). Kept until it changes.
+step_stage_os() {
+  local src="${E3M_UPGRADE_TREE:-${E3M_TOOLROOT:-}}" d id
+  [ -n "$src" ] && [ -d "$src/usr" ] || die "no OS tree to stage (E3M_UPGRADE_TREE or E3M_TOOLROOT: '$src')"
+  d=$(hpath "$E3M/os-tree"); id="$(tree_os_name "$src") | ${E3_IMAGE:-}"
+  if [ -d "$d/usr" ] && [ "$(cat "$d.id" 2>/dev/null)" = "$id" ]; then info "OS tree already staged ($id)"; return 0; fi
+  rm -rf "$d.new" "$d.id"; mkdir -p "$d.new"
+  cp -a "$src/." "$d.new/"
+  rm -rf "$d"; mv "$d.new" "$d"; echo "$id" > "$d.id"
+  info "staged the OS tree '$id' ($(du -sm "$d" | cut -f1) MiB) at $E3M/os-tree"
+}
+
+emit_upgrade_watchdog_sh() {
+cat <<'EOF'
+#!/bin/bash
+# e3p C16: trial boot of an Elemental 3 OS upgrade (e3m-convert upgrade-arm). The previous snapshot is the default boot
+# entry, this snapshot the one-shot next entry. If the node is not Ready in time, reboot: the default entry then boots
+# the previous snapshot. On every other snapshot, and once the trial passed, it does nothing.
+STAMP="${E3M_STAMP:-/var/lib/e3m}"
+[ -r "$STAMP/upgrade-trial" ] || exit 0
+read -r ID TIMEOUT AUTO < "$STAMP/upgrade-trial"
+SNAP=$(sed -n 's|.*rootflags=subvol=@/\.snapshots/\([0-9][0-9]*\)/snapshot.*|\1|p' "${E3M_CMDLINE_FILE:-/proc/cmdline}")
+[ -n "$ID" ] && [ "$SNAP" = "$ID" ] || exit 0
+[ -e "$STAMP/upgrade-$ID.passed" ] && exit 0
+TIMEOUT="${TIMEOUT:-900}"
+KUBECTL="${KUBECTL:-/var/lib/rancher/rke2/bin/kubectl}"
+KCFG=/etc/rancher/rke2/rke2.yaml
+[ -r "$KCFG" ] || KCFG=/var/lib/rancher/rke2/agent/kubelet.kubeconfig   # agent nodes
+BOOT=$(cat "${E3M_BOOTID_FILE:-/proc/sys/kernel/random/boot_id}")
+log() { echo "e3m-upgrade-watchdog: $*"; echo "e3m-upgrade-watchdog: $*" > /dev/kmsg 2>/dev/null || true; }
+start=$(date +%s)
+log "trial boot of snapshot $ID, waiting up to ${TIMEOUT}s for node $(hostname) to become Ready"
+while [ $(( $(date +%s) - start )) -lt "$TIMEOUT" ]; do
+    if [ -x "$KUBECTL" ]; then
+        st=$("$KUBECTL" --kubeconfig "$KCFG" --request-timeout=10s get node "$(hostname)" \
+             -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status} {.status.nodeInfo.bootID}' 2>/dev/null)
+        # Ready reported by the kubelet of THIS boot, not the stale status of the previous one
+        if [ "$st" = "True $BOOT" ] || [ "$st" = "True $(echo "$BOOT" | tr -d -)" ]; then
+            log "node is Ready after $(( $(date +%s) - start ))s; trial of snapshot $ID passed"
+            date -u +%FT%TZ > "$STAMP/upgrade-$ID.passed"
+            if [ "$AUTO" = 1 ]; then /usr/local/e3-migration/bin/e3m-convert upgrade-confirm; fi
+            exit 0
+        fi
+    fi
+    sleep "${E3M_POLL:-10}"
+done
+log "node not Ready after ${TIMEOUT}s; rebooting to the previous snapshot (the default entry)"
+date -u +%FT%TZ > "$STAMP/upgrade-$ID.failed"
+sync
+systemctl reboot --force || echo b > /proc/sysrq-trigger
+EOF
+}
+
+emit_upgrade_watchdog_service() {
+cat <<'EOF'
+[Unit]
+Description=e3p C16 upgrade trial watchdog (falls back to the previous snapshot if the node is not Ready)
+DefaultDependencies=no
+IgnoreOnIsolate=yes
+ConditionPathExists=/var/lib/e3m/upgrade-trial
+
+[Service]
+Type=simple
+ExecStart=/etc/e3m/upgrade-watchdog.sh
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+# into the RUNNING system's /etc before the tool runs: the tool's 3-way merge carries files a user created in /etc into
+# the new snapshot (docs/filesystem.md, merge matrix), so the new snapshot has the watchdog when it boots
+install_upgrade_watchdog() {
+  local S; S=$(tp /etc/systemd/system)
+  mkdir -p "$(tp /etc/e3m)" "$S/sysinit.target.wants"
+  emit_upgrade_watchdog_sh > "$(tp /etc/e3m/upgrade-watchdog.sh)"; chmod 755 "$(tp /etc/e3m/upgrade-watchdog.sh)"
+  emit_upgrade_watchdog_service > "$S/e3m-upgrade-watchdog.service"; chmod 644 "$S/e3m-upgrade-watchdog.service"
+  ln -sf ../e3m-upgrade-watchdog.service "$S/sysinit.target.wants/e3m-upgrade-watchdog.service"
+}
+
+replace_entry() {  # <from-file> <to-file>: a whole-file replace on the ESP (vfat: rename over the old file)
+  cp "$1" "$2.e3m-new" && mv -f "$2.e3m-new" "$2"
+}
+
+step_upgrade() {
+  local ff P N E log tree
+  [ "$(host_kind)" = elemental3 ] || die "upgrade runs on an Elemental 3 host; this host is $(host_kind)"
+  case "$(state_get upg_phase)" in upgraded|armed) info "upgrade already made snapshot $(state_get upg_id) (state $(state_get upg_phase)); nothing to do"; return 0 ;; esac
+  ff=$(mktemp); upgrade_facts_gather > "$ff"
+  if ! upgrade_eval "$ff" > "$ff.out"; then cat "$ff.out" >&2; rm -f "$ff" "$ff.out"; die "upgrade precheck refused"; fi
+  rm -f "$ff" "$ff.out"
+  P=$(booted_snapshot); E="$(esp_dir)/loader/entries"; tree="$E3M/os-tree"; log="$E3M/upgrade.log"
+  mkdir -p "$E3M/upgrade"; cp "$E/active" "$E3M/upgrade/active-before-$P"
+  prev_gc; prev_stage "$P"   # C27: snapshot P's kernel and initrd copied before the tool can rewrite them
+  install_upgrade_watchdog
+  info "elemental3ctl upgrade: snapshot $P ('$(host_os_name)') -> '$(tree_os_name "$tree")'"
+  if ! "$E3M/elemental3ctl" --debug upgrade --os-image "dir://$tree" > "$log" 2>&1; then
+    tail -30 "$log" >&2
+    N=$(esp_newest_snapshot)
+    if [ -n "$N" ] && [ "$N" != "$P" ] && [ -d "$(tp "/.snapshots/$N/snapshot")" ]; then
+      # the tool fails after its commit only in the cleanup (prune, snapper cleanup): the new snapshot is the default
+      info "E3M-UPGRADE-WARN: elemental3ctl failed after committing snapshot $N; it is armed like a successful upgrade"
+    else
+      # before the commit the tool deletes its snapshot, but the ESP entries it wrote stay (upgrade.go: the boot loader
+      # is installed before the commit; the rollback only deletes the snapshot): put the default entry back
+      if [ "$(entry_snapshot "$E/active")" != "$P" ]; then replace_entry "$E3M/upgrade/active-before-$P" "$E/active"; info "E3M-UPGRADE-ESP-RESTORED: the default entry boots snapshot $P again"; fi
+      prev_after_tool_failure "$P" || info "E3M-UPGRADE-WARN: could not point entry $P at its copy $(state_get upg_prev)"   # C27
+      die "elemental3ctl upgrade failed (log $log); snapshot $P is unchanged and the default"
+    fi
+  else
+    grep -q 'Upgrade completed' "$log" || die "elemental3ctl upgrade did not report 'Upgrade completed' (log $log)"
+    N=$(esp_newest_snapshot)
+  fi
+  [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" != "$P" ] || die "no new snapshot entry in the ESP after the upgrade (entries '$(esp_entries)')"
+  state_set upg_from "$P"; state_set upg_id "$N"; state_set upg_target "$(tree_os_name "$tree")"; state_set upg_phase upgraded
+  info "E3M-UPGRADED: snapshot $N made; snapshot $P stays bootable"
+}
+
+# e3p L31: a bound on every trial boot BEFORE the root file system is mounted (reports/L31.md). In the trial entry's
+# cmdline: rd.timeout=<s> (dracut's systemd initrd gives the root device's job this timeout instead of none; when it
+# expires the initrd fails and enters emergency mode), rd.emergency=reboot and rd.shell=0 (emergency mode reboots instead
+# of opening a shell). The one-shot next_entry is used up by then, so GRUB boots the default entry (previous snapshot).
+# An rd.timeout already on the line with a value > 0 is kept (the operator's choice for slow storage).
+E3M_TRIAL_ROOT_WAIT="${E3M_TRIAL_ROOT_WAIT:-300}"
+trial_bound_entry() {  # <entry-file>
+  local f="$1" c w out="" t
+  c=$(grub2-editenv "$f" list 2>/dev/null | sed -n 's/^cmdline=//p')
+  [ -n "$c" ] || die "boot entry $f has no cmdline; not arming an unbounded trial"
+  [[ "$E3M_TRIAL_ROOT_WAIT" =~ ^[1-9][0-9]*$ ]] || die "E3M_TRIAL_ROOT_WAIT must be a positive number of seconds"
+  t="rd.timeout=$E3M_TRIAL_ROOT_WAIT"
+  for w in $c; do
+    case "$w" in
+      rd.timeout=0) ;;
+      rd.timeout=[1-9]*) t="$w" ;;
+      rd.emergency|rd.emergency=*|rd.shell|rd.shell=*) ;;
+      *) out="$out $w" ;;
+    esac
+  done
+  out="${out# } $t rd.emergency=reboot rd.shell=0"
+  if ! { cp "$f" "$f.e3m-new" && grub2-editenv "$f.e3m-new" set "cmdline=$out" && mv -f "$f.e3m-new" "$f"; }; then
+    die "could not write the bound into boot entry $f"
+  fi
+  info "E3M-UPGRADE-TRIAL-BOUND: entry $(basename "$f") boots with $t rd.emergency=reboot rd.shell=0"
+}
+
+# e3p L31: why the upgrade state is rolled-back, from what stays on the node (repeated by every later job pod)
+upgrade_rollback_reason() {
+  local id from
+  id=$(state_get upg_id); from=$(state_get upg_from)
+  if [ -f "$(hpath "/var/lib/e3m/upgrade-$id.failed")" ]; then
+    echo "snapshot $id failed its trial boot (the trial watchdog found the node not Ready in time) and the node came back on snapshot $from"
+  elif [ -f "$(hpath "/var/lib/e3m/upgrade-$id.passed")" ]; then
+    echo "snapshot $id had passed its trial; it was rolled back to snapshot $from by upgrade-rollback"
+  else
+    echo "the trial boot of snapshot $id (armed on boot $(state_get upg_boot)) never reached the trial watchdog (kernel, initrd or root device failure, or a power-cycle) and the node came back on snapshot $from"
+  fi
+}
+
+grub_menu_index() {  # <entry-name>: its 0-based position in the ESP's "entries" (= GRUB's menu index); rc 1 if absent
+  local i=0 e
+  for e in $(esp_entries); do
+    if [ "$e" = "$1" ]; then echo "$i"; return 0; fi
+    i=$((i + 1))
+  done
+  return 1
+}
+
+# ==== C27: the previous snapshot keeps its own kernel and initrd on the ESP (reports/C26.md (b), reports/C27.md) =======
+# Every entry of one kernel version loads /<ID>/<kver>/{vmlinuz,initrd}, and "elemental3ctl upgrade" rewrites those
+# files in place (installKernelInitrd). A new snapshot with another initrd (or kernel build) under the SAME version
+# would therefore also break the previous snapshot's entry, which is the trial's fallback. So:
+#   - "upgrade" copies what the previous snapshot's entry loads (kernel, its .hmac, initrd) to
+#     /e3m/prev/<kver>-<16 hex>/ on the ESP BEFORE the tool runs, after checking the ESP's free space (content address:
+#     the hex is a sha256 over both files' sha256; SHA256SUMS and SOURCE inside);
+#   - "upgrade-arm" compares: if the tool left the files byte-identical, the copy is removed (nothing to protect);
+#     otherwise entry P points at the copy, and "active" (= entry P during the trial) with it. If no verified copy
+#     exists the arm is refused: the node stays on P (default entry and snapper default) and the job stops (exit 3)
+#     with the reason, never a half-protected trial;
+#   - "upgrade-confirm" keeps the copy for entry P (still selectable in the menu and the target of upgrade-rollback),
+#     points OLDER entries that load a copy back at the shared files of their kernel version (as without C27;
+#     E3M_PREV_KEEP_OLDER=1 keeps them) and removes every copy no entry file names. "upgrade-rollback" and the start of
+#     the next "upgrade" remove unnamed copies too (the tool deletes the entry files of the snapshots it prunes).
+# The tool's pruneOldKernels only removes directories below /<ID>/, so it never touches /e3m/prev.
+E3M_PREV_ROOT=/e3m/prev                         # C27: below the ESP root (GRUB's root is the ESP)
+E3M_ESP_SLACK_MIB="${E3M_ESP_SLACK_MIB:-16}"    # C27: ESP space kept free beyond the copy and the tool's own write
+entry_key() { [ -f "$1" ] || return 0; grub2-editenv "$1" list 2>/dev/null | sed -n "s/^$2=//p" | tail -1; }          # C27
+prev_hmac() { echo "$(dirname "$1")/.$(basename "$1").hmac"; }   # C27: the tool's FIPS file next to the kernel (FindKernelHmac)
+prev_is_copy() { case "$1" in "$E3M_PREV_ROOT"/*) return 0 ;; esac; return 1; }                                      # C27
+prev_files() {  # C27 <linux> <initrd>: the ESP-relative files of one boot: kernel, initrd, the kernel's .hmac if present
+  echo "$1"; echo "$2"; if [ -f "$(esp_dir)$(prev_hmac "$1")" ]; then prev_hmac "$1"; fi
+}
+prev_mib() {  # C27 <files...> (ESP-relative): their space, each file rounded up to a whole MiB (any vfat cluster size)
+  local d f s t=0; d=$(esp_dir)
+  for f in "$@"; do s=$(stat -c %s "$d$f" 2>/dev/null) || return 1; t=$(( t + (s + 1048575) / 1048576 )); done
+  echo "$t"
+}
+esp_free_mib() { df -Pk "$(esp_dir)" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}'; }                           # C27
+file_sha() { sha256sum < "$1" | cut -d' ' -f1; }                                                                     # C27
+prev_key() {  # C27 <linux> <initrd>: <kver>-<16 hex>, the hex a sha256 over the two files' sha256 (content address)
+  local d a b; d=$(esp_dir)
+  a=$(file_sha "$d$1") && b=$(file_sha "$d$2") || return 1
+  echo "$(basename "$(dirname "$1")")-$(printf '%s\n%s\n' "$a" "$b" | sha256sum | cut -c1-16)"
+}
+prev_verify() {  # C27 <copy-dir> (ESP-relative): every file listed in its SHA256SUMS present and matching
+  local c; c="$(esp_dir)$1"
+  [ -s "$c/SHA256SUMS" ] && ( cd "$c" && sha256sum -c --quiet --status SHA256SUMS ) 2>/dev/null
+}
+prev_sum_of() { sed -n "s/^\([0-9a-f]\{64\}\)  $2\$/\1/p" "$(esp_dir)$1/SHA256SUMS" 2>/dev/null; }   # C27 <copy-dir> <basename>
+prev_named() {  # C27: every linux= and initrd= the ESP's entry files name (one per line)
+  local f
+  for f in "$(esp_dir)"/loader/entries/*; do
+    [ -f "$f" ] || continue
+    case "$f" in *.e3m-new) continue ;; esac
+    entry_key "$f" linux; entry_key "$f" initrd
+  done
+}
+prev_space_facts() {  # C27: the ESP facts of upgrade_eval for the booted snapshot's entry
+  local P e L I c files mib="" need="" ok=0
+  P=$(booted_snapshot); e="$(esp_dir)/loader/entries/$P"
+  L=$(entry_key "$e" linux); I=$(entry_key "$e" initrd)
+  if [ -n "$L" ] && [ -n "$I" ] && [ -f "$(esp_dir)$L" ] && [ -f "$(esp_dir)$I" ]; then
+    ok=1; files=$(prev_files "$L" "$I")
+    # shellcheck disable=SC2086  # one ESP path per word (the tool's paths have no blanks)
+    mib=$(prev_mib $files) || mib=""
+    if prev_is_copy "$L"; then need=0
+    elif c=$(prev_key "$L" "$I") && prev_verify "$E3M_PREV_ROOT/$c"; then need=0
+    else need=$mib; fi
+  fi
+  echo "prev_entry_ok=$ok"; echo "prev_linux=$L"; echo "prev_initrd=$I"
+  echo "esp_free_mib=$(esp_free_mib)"; echo "esp_copy_mib=$need"; echo "esp_tool_mib=$mib"
+}
+upgrade_refuse() {  # C27 <reason>: the upgrade of this node stops; the job repeats the reason in its cause line (exit 3)
+  state_set upg_reason "$1"; state_set upg_phase refused
+  die "E3M-UPGRADE-REFUSED: $1"
+}
+prev_stage() {  # C27 <P>: before the tool runs: copy what entry P loads, unless entry P loads a copy already
+  local P="$1" d e L I c files need tool free s f
+  d=$(esp_dir); e="$d/loader/entries/$P"
+  L=$(entry_key "$e" linux); I=$(entry_key "$e" initrd)
+  state_set upg_prev ""; state_set upg_prev_src ""
+  if prev_is_copy "$L"; then
+    prev_verify "$(dirname "$L")" && [ -f "$d$I" ] || upgrade_refuse "entry $P loads $L, a kept copy that is missing or does not match its checksums; the fallback to snapshot $P would not boot"
+    info "E3M-UPGRADE-PREV-PROTECTED: entry $P already loads its own copy $(dirname "$L") (checksums verified); nothing to copy"
+    return 0
+  fi
+  [ -n "$L" ] && [ -n "$I" ] && [ -f "$d$L" ] && [ -f "$d$I" ] || upgrade_refuse "entry $P names kernel '$L' and initrd '$I', not both present on the ESP; cannot keep a copy for the fallback"
+  [ "$(dirname "$L")" = "$(dirname "$I")" ] && [ "$(basename "$L")" != "$(basename "$I")" ] || upgrade_refuse "entry $P's kernel '$L' and initrd '$I' are not two files of one directory (the tool's layout); not copied"
+  c=$(prev_key "$L" "$I") || upgrade_refuse "could not read entry $P's kernel or initrd on the ESP"
+  c="$E3M_PREV_ROOT/$c"
+  if [ -d "$d$c" ] && prev_verify "$c"; then
+    info "E3M-UPGRADE-PREV-STAGED: $c already holds snapshot $P's kernel and initrd (same content, checksums verified)"
+  else
+    files=$(prev_files "$L" "$I")
+    # shellcheck disable=SC2086  # one ESP path per word
+    need=$(prev_mib $files) || upgrade_refuse "could not size entry $P's kernel and initrd"
+    tool=$need; free=$(esp_free_mib)
+    [[ "$free" =~ ^[0-9]+$ ]] || upgrade_refuse "free space of the ESP ($E3M_ESP) unreadable; not copying snapshot $P's kernel and initrd"
+    [ "$free" -ge $(( need + tool + E3M_ESP_SLACK_MIB )) ] || upgrade_refuse "the ESP has $free MiB free; keeping snapshot $P's kernel and initrd needs $need MiB, the tool's own write up to $tool MiB, + $E3M_ESP_SLACK_MIB MiB margin"
+    rm -rf "$d$c.e3m-new"; mkdir -p "$d$c.e3m-new"
+    : > "$d$c.e3m-new/SHA256SUMS.e3m-new"
+    for f in $files; do
+      if ! { s=$(file_sha "$d$f") && cp "$d$f" "$d$c.e3m-new/"; }; then rm -rf "$d$c.e3m-new"; upgrade_refuse "copying $f to $c failed (ESP full or read error)"; fi
+      echo "$s  $(basename "$f")" >> "$d$c.e3m-new/SHA256SUMS.e3m-new"
+    done
+    mv "$d$c.e3m-new/SHA256SUMS.e3m-new" "$d$c.e3m-new/SHA256SUMS"
+    printf 'linux=%s\ninitrd=%s\nsnapshot=%s\n' "$L" "$I" "$P" > "$d$c.e3m-new/SOURCE"
+    sync -f "$d$c.e3m-new/SHA256SUMS" 2>/dev/null || sync
+    prev_verify "$c.e3m-new" || { rm -rf "$d$c.e3m-new"; upgrade_refuse "the copy of snapshot $P's kernel and initrd in $c does not match the originals"; }
+    rm -rf "$d$c"; mv "$d$c.e3m-new" "$d$c"
+    info "E3M-UPGRADE-PREV-STAGED: snapshot $P's kernel and initrd ($need MiB) copied to $c before the tool runs (ESP had $free MiB free)"
+  fi
+  state_set upg_prev "$c"; state_set upg_prev_src "$L $I"
+}
+prev_point() {  # C27 <entry-file> <copy-dir> <linux> <initrd>: the entry loads the copy's files (whole-file replace)
+  local f="$1" c="$2"
+  cp "$f" "$f.e3m-new" && grub2-editenv "$f.e3m-new" set "linux=$c/$(basename "$3")" "initrd=$c/$(basename "$4")" && mv -f "$f.e3m-new" "$f"
+}
+prev_changed() {  # C27 <copy-dir> <linux> <initrd>: which of the shared files differ from the copy ("" = identical)
+  local d c="$1" out=""; d=$(esp_dir)
+  if [ ! -f "$d$2" ] || [ "$(file_sha "$d$2")" != "$(prev_sum_of "$c" "$(basename "$2")")" ]; then out="kernel"; fi
+  if [ ! -f "$d$3" ] || [ "$(file_sha "$d$3")" != "$(prev_sum_of "$c" "$(basename "$3")")" ]; then out="${out:+$out and }initrd"; fi
+  echo "$out"
+}
+arm_refuse() {  # C27 <P> <N> <reason>: no protected trial: the node stays on P (as upgrade-rollback leaves it), job exit 3
+  local P="$1" N="$2" E G; E="$(esp_dir)/loader/entries"; G="$(esp_dir)/grubenv"
+  replace_entry "$E/$P" "$E/active" || true
+  grub2-editenv "$G" unset next_entry || true
+  snapper --no-dbus modify --default "$P" || true
+  rm -f "$(tp /var/lib/e3m/upgrade-trial)"
+  upgrade_refuse "not arming the trial of snapshot $N: $3; the default entry and snapper's default are snapshot $P again"
+}
+prev_arm() {  # C27 <N> <P>: before the default entry becomes P's: entry P must not load files the tool rewrote
+  local N="$1" P="$2" d e L I c src ch
+  d=$(esp_dir); e="$d/loader/entries/$P"
+  L=$(entry_key "$e" linux); I=$(entry_key "$e" initrd)
+  if prev_is_copy "$L"; then
+    prev_verify "$(dirname "$L")" && [ -f "$d$I" ] || arm_refuse "$P" "$N" "entry $P loads $L, a kept copy that is missing or does not match its checksums"
+    info "E3M-UPGRADE-PREV-KEPT: entry $P loads its own copy $(dirname "$L") (checksums verified); the tool's files cannot change it"
+    return 0
+  fi
+  c=$(state_get upg_prev); src=$(state_get upg_prev_src)
+  [ -n "$c" ] && [ "$src" = "$L $I" ] || arm_refuse "$P" "$N" "no copy of snapshot $P's kernel and initrd was taken before the upgrade (entry $P loads '$L $I', recorded copy '${c:-none}' of '${src:-none}'); the fallback could load the new snapshot's files"
+  prev_verify "$c" || arm_refuse "$P" "$N" "the copy $c of snapshot $P's kernel and initrd is missing or does not match its checksums"
+  ch=$(prev_changed "$c" "$L" "$I")
+  if [ -z "$ch" ]; then
+    state_set upg_prev ""; state_set upg_prev_src ""
+    info "E3M-UPGRADE-PREV-SAME: the new snapshot's kernel and initrd in $(dirname "$L") are byte-identical to snapshot $P's (sha256 $(prev_sum_of "$c" "$(basename "$I")" | cut -c1-16)... initrd); no copy needed, entry $P keeps them"
+    prev_gc
+    return 0
+  fi
+  prev_point "$e" "$c" "$L" "$I" || arm_refuse "$P" "$N" "could not point entry $P at its copy $c"
+  info "E3M-UPGRADE-PREV-KEPT: the tool rewrote the $ch in $(dirname "$L"); entry $P (and the default entry during the trial) now loads snapshot $P's own copy $c"
+}
+prev_after_tool_failure() {  # C27 <P>: the tool failed before its commit after rewriting the shared files (C26 (b) extra)
+  local P="$1" d E c src L I ch
+  d=$(esp_dir); E="$d/loader/entries"; c=$(state_get upg_prev); src=$(state_get upg_prev_src)
+  [ -n "$c" ] && prev_verify "$c" || return 0
+  read -r L I <<< "$src"
+  ch=$(prev_changed "$c" "$L" "$I"); [ -n "$ch" ] || return 0
+  if [ "$(entry_key "$E/$P" linux)" = "$L" ]; then prev_point "$E/$P" "$c" "$L" "$I" || return 1; fi
+  if [ "$(entry_key "$E/active" linux)" = "$L" ]; then prev_point "$E/active" "$c" "$L" "$I" || return 1; fi
+  info "E3M-UPGRADE-ESP-PREV-RESTORED: the tool had rewritten the $ch in $(dirname "$L") before it failed; entry $P and the default entry load snapshot $P's own copy $c"
+}
+prev_release_older() {  # C27 <P>: at confirm: entries other than "active" and P that load a copy go back to the shared files
+  local P="$1" d f n L I sl si
+  [ "${E3M_PREV_KEEP_OLDER:-0}" = 1 ] && return 0
+  d=$(esp_dir)
+  for f in "$d"/loader/entries/*; do
+    [ -f "$f" ] || continue; n=$(basename "$f")
+    case "$n" in *.e3m-new|active) continue ;; esac
+    [ "$n" = "$P" ] && continue
+    L=$(entry_key "$f" linux); prev_is_copy "$L" || continue
+    I=$(entry_key "$f" initrd)
+    sl=$(sed -n 's/^linux=//p' "$d$(dirname "$L")/SOURCE" 2>/dev/null); si=$(sed -n 's/^initrd=//p' "$d$(dirname "$L")/SOURCE" 2>/dev/null)
+    if [ -n "$sl" ] && [ -n "$si" ] && [ -f "$d$sl" ] && [ -f "$d$si" ]; then
+      if ! { cp "$f" "$f.e3m-new" && grub2-editenv "$f.e3m-new" set "linux=$sl" "initrd=$si" && mv -f "$f.e3m-new" "$f"; }; then continue; fi
+      info "E3M-UPGRADE-PREV-RELEASED: entry $n loads the shared $sl again (as before C27); only snapshot $P's copy is kept"
+    else
+      info "E3M-UPGRADE-PREV-HELD: entry $n keeps its copy $(dirname "$L") (no shared kernel and initrd of its version on the ESP)"
+    fi
+  done
+}
+prev_gc() {  # C27: remove copies below /e3m/prev that no entry file names (and left-overs of an interrupted copy)
+  local d c r named staged=""
+  d=$(esp_dir); [ -d "$d$E3M_PREV_ROOT" ] || return 0
+  named=$(prev_named)
+  case "$(state_get upg_phase)" in upgraded|armed) staged=$(state_get upg_prev) ;; esac
+  for c in "$d$E3M_PREV_ROOT"/*; do
+    [ -e "$c" ] || continue
+    r="$E3M_PREV_ROOT/$(basename "$c")"
+    [ -n "$staged" ] && [ "$r" = "$staged" ] && continue
+    case $'\n'"$named"$'\n' in *$'\n'"$r/"*) continue ;; esac
+    rm -rf "$c"; info "E3M-UPGRADE-PREV-CLEANED: $r removed (no boot entry loads it)"
+  done
+}
+
+step_upgrade_arm() {
+  local N P E G save idx
+  [ "$(host_kind)" = elemental3 ] || die "upgrade-arm runs on an Elemental 3 host; this host is $(host_kind)"
+  case "$(state_get upg_phase)" in upgraded|armed) ;; *) die "nothing to arm (upgrade state '$(state_get upg_phase)')" ;; esac
+  N=$(state_get upg_id); P=$(state_get upg_from); E="$(esp_dir)/loader/entries"; G="$(esp_dir)/grubenv"
+  [ "$(booted_snapshot)" = "$P" ] || die "upgrade-arm runs on the previous snapshot $P; this boot runs snapshot '$(booted_snapshot)'"
+  [ -f "$E/$N" ] && [ -f "$E/$P" ] || die "boot entry $N or $P missing in $E"
+  [ "$(entry_snapshot "$E/$P")" = "$P" ] || die "entry $P does not boot snapshot $P"
+  save="$E3M/upgrade/active-$N"; mkdir -p "$E3M/upgrade"
+  if [ ! -f "$save" ]; then
+    [ "$(entry_snapshot "$E/active")" = "$N" ] || die "the default entry does not boot snapshot $N; not saving it"
+    cp "$E/active" "$save"
+  fi
+  prev_arm "$N" "$P"   # C27: entry P must not load the kernel/initrd the tool rewrote; before it becomes the default
+  replace_entry "$E/$P" "$E/active"
+  trial_bound_entry "$E/$N"   # e3p L31: before next_entry, so the one-shot never starts an unbounded entry
+  # e3p L31 (finding of part B1): the ESP's grub.cfg does 'set default="${next_entry}"' and builds the menu from
+  # "entries" in order (--id = the entry's name). GRUB reads a NUMERIC default as a menu INDEX, not as an id, so
+  # next_entry=<snapshot number> started the right entry only while the entries were "active 1 2 .. N"; once the tool
+  # pruned snapshot 1 it pointed past the menu and GRUB booted index 0 (active) without any trial. Write the index.
+  idx=$(grub_menu_index "$N") || die "entry $N is not in the boot menu (entries '$(esp_entries)'); not arming"
+  grub2-editenv "$G" set "next_entry=$idx"
+  info "E3M-UPGRADE-NEXT-ENTRY: next_entry=$idx (menu position of entry $N in '$(esp_entries)')"
+  mkdir -p "$(tp /var/lib/e3m)"
+  echo "$N ${E3M_TRIAL_TIMEOUT:-900} ${E3M_AUTO_CONFIRM:-0}" > "$(tp /var/lib/e3m/upgrade-trial)"
+  rm -f "$(tp "/var/lib/e3m/upgrade-$N.passed")" "$(tp "/var/lib/e3m/upgrade-$N.failed")"
+  state_set upg_boot "$(boot_id)"; state_set upg_phase armed
+  info "E3M-UPGRADE-ARMED: the next boot (once) starts snapshot $N; the default entry starts snapshot $P"
+}
+
+step_upgrade_confirm() {
+  local N save E
+  [ "$(host_kind)" = elemental3 ] || die "upgrade-confirm runs on an Elemental 3 host; this host is $(host_kind)"
+  N=$(state_get upg_id); save="$E3M/upgrade/active-$N"; E="$(esp_dir)/loader/entries"
+  case "$(state_get upg_phase)" in done) info "snapshot $N is confirmed already"; return 0 ;; armed) ;; *) die "nothing to confirm (upgrade state '$(state_get upg_phase)')" ;; esac
+  [ "$(booted_snapshot)" = "$N" ] || die "upgrade-confirm runs on the new snapshot $N; this boot runs snapshot '$(booted_snapshot)'"
+  [ -f "$(tp "/var/lib/e3m/upgrade-$N.passed")" ] || die "the trial of snapshot $N has not passed"
+  [ "$(entry_snapshot "$save")" = "$N" ] || die "the saved default entry $save does not boot snapshot $N"
+  replace_entry "$save" "$E/active"
+  rm -f "$(tp /var/lib/e3m/upgrade-trial)"
+  state_set upg_phase "done"
+  info "E3M-UPGRADE-CONFIRMED: snapshot $N is the default entry; snapshot $(state_get upg_from) keeps its own entry"
+  prev_release_older "$(state_get upg_from)"; prev_gc   # C27: keep P's copy only; copies no entry loads are removed
+}
+
+# upgrade-rollback: the previous snapshot becomes the default again: its entry as "active" and snapper's default (the
+# base of the next upgrade, pkg/transaction/snapper.go Start: createNewSnapshot(defaultID); the same call the tool
+# makes at its commit, pkg/snapper/snapper.go SetDefault, here on the running root)
+step_upgrade_rollback() {
+  local N P B E G reboot=0
+  [ "${1:-}" = --reboot ] && reboot=1
+  [ "$(host_kind)" = elemental3 ] || die "upgrade-rollback runs on an Elemental 3 host; this host is $(host_kind)"
+  N=$(state_get upg_id); P=$(state_get upg_from); B=$(booted_snapshot); E="$(esp_dir)/loader/entries"; G="$(esp_dir)/grubenv"
+  case "$(state_get upg_phase)" in
+    armed|upgraded) [ "$B" = "$P" ] || die "snapshot $N is on trial; let the watchdog fall back, or reboot the node, then roll back" ;;
+    done) [ "$B" = "$N" ] || die "this boot runs snapshot '$B', neither the upgraded $N nor the previous $P" ;;
+    rolled-back) info "rolled back already (default snapshot $P)"; return 0 ;;
+    *) die "nothing to roll back (upgrade state '$(state_get upg_phase)')" ;;
+  esac
+  [ "$(entry_snapshot "$E/$P")" = "$P" ] || die "the entry of snapshot $P is gone (pruned?); select a snapshot in the boot menu instead"
+  replace_entry "$E/$P" "$E/active"
+  grub2-editenv "$G" unset next_entry
+  snapper --no-dbus modify --default "$P" || die "snapper could not make snapshot $P the default; the boot entry already starts it"
+  rm -f "$(tp /var/lib/e3m/upgrade-trial)"
+  state_set upg_phase rolled-back
+  info "E3M-UPGRADE-ROLLED-BACK-TO: snapshot $P (default entry and snapper default); snapshot $N stays until pruned"
+  prev_gc   # C27: entries P and N keep the files they load (P's copy, N's shared files); unnamed copies go
+  if [ "$reboot" = 1 ] && [ "$B" != "$P" ]; then systemd-run --on-active=5 systemctl reboot; info "reboot in 5 s (to snapshot $P)"; fi
+}
+
+# reboot (C16, lab convenience for the run plan): a drained node reboots in 5 s, as undo --reboot does
+step_reboot() { systemd-run --on-active=5 systemctl reboot; info "reboot of $(hostname) in 5 s"; }
+
+step_clear_upgrade() { state_set upg_phase cleared; info "upgrade state cleared; the next job upgrades again"; }
+
+# job_upgrade: the Elemental 3 branch of "job" when the release names another OS than the host runs (or an upgrade is
+# under way). Same exit codes as the conversion: 0 done, 10 reboot now, 3 fatal (no retry), other retryable.
+job_refused_line() {  # C27: the stored refusal as the job's cause line (the termination message), exit code 3
+  info "E3M-FATAL: upgrade state refused: $(state_get upg_reason | grep . || echo 'the upgrade precheck refused this node'); run 'e3m-convert clear-upgrade' on the node for a new attempt"
+  return $E3M_RC_FATAL
+}
+job_arm() {  # C27: upgrade-arm; a refused arm (no protected fallback) is fatal with its reason, other failures retried
+  hstep upgrade-arm && return 0
+  if [ "$(state_get upg_phase)" = refused ]; then job_refused_line; return $E3M_RC_FATAL; fi
+  return 1
+}
+
+job_upgrade() {
+  local upg booted now id from waited=0 wait_max pc reason   # C27: pc, reason
+  upg=$(state_get upg_phase); booted=$(booted_snapshot); now=$(boot_id); id=$(state_get upg_id); from=$(state_get upg_from)
+  info "job: Elemental 3 upgrade: host '$(host_os_name)' snapshot ${booted:-?}, release '${E3M_TARGET_OS:-}', state ${upg:-none}"
+  case "$upg" in
+  armed)
+    if [ "$booted" = "$id" ]; then
+      wait_max="${E3M_JOB_WAIT:-$(( ${E3M_TRIAL_TIMEOUT:-900} + 300 ))}"
+      until [ -f "$(hpath "/var/lib/e3m/upgrade-$id.passed")" ]; do
+        [ -f "$(hpath "/var/lib/e3m/upgrade-$id.failed")" ] && { info "trial of snapshot $id failed; the watchdog reboots to snapshot $from"; return 1; }
+        [ "$waited" -ge "$wait_max" ] && { info "trial of snapshot $id not passed after $waited s"; return 1; }
+        sleep 10; waited=$((waited + 10))
+      done
+      hstep upgrade-confirm || return 1
+      hstep carry-units || { info "E3M-CARRY-FAILED: rancher-system-agent could not be enabled; Rancher cannot apply plans to this node"; return 1; }
+      hstep label-rke2 || info "E3M-LABEL-WARN: label-rke2 failed; RKE2 may run as unconfined_service_t after its next start"   # C19
+      hstep carry-time || info "E3M-TIME-WARN: carry-time failed; time sync not configured from the old OS's servers"
+      hstep status || true
+      info "E3M-UPGRADE-DONE"; info "E3M-NODE-DONE"; return 0
+    elif [ "$booted" = "$from" ]; then
+      if [ "$(state_get upg_boot)" = "$now" ]; then job_arm || return $?; return $E3M_RC_REBOOT; fi    # armed, not rebooted yet (C27: job_arm)
+      hstep upgrade-rollback || info "E3M-UPGRADE-ROLLBACK-INCOMPLETE: run 'e3m-convert upgrade-rollback' on the node"
+      info "E3M-UPGRADE-ROLLED-BACK: snapshot $id was armed on boot $(state_get upg_boot); boot $now runs snapshot $from; $(upgrade_rollback_reason)"
+      return $E3M_RC_FATAL
+    fi
+    info "E3M-FATAL: the booted snapshot '$booted' is neither the new ($id) nor the previous ($from)"; return $E3M_RC_FATAL ;;
+  upgraded)
+    [ "$booted" = "$from" ] || { info "E3M-FATAL: snapshot '$booted' booted before the trial of $id was armed; check the node, then upgrade-rollback or upgrade-arm"; return $E3M_RC_FATAL; }
+    job_arm || return $?; info "E3M-UPGRADE-ARMED: reboot into the trial boot of snapshot $id"; return $E3M_RC_REBOOT ;;   # C27: job_arm
+  rolled-back)   # e3p L31: every later pod repeats the stored reason (its termination message is the one read first)
+    info "E3M-FATAL: upgrade state rolled-back: $(upgrade_rollback_reason); run 'e3m-convert clear-upgrade' on the node for a new attempt"; return $E3M_RC_FATAL ;;
+  refused)   # C27: with the stored reason (precheck FAIL lines, the ESP space, a refused arm)
+    job_refused_line; return $E3M_RC_FATAL ;;
+  *)
+    step_stage
+    step_stage_os
+    # C27: the precheck's FAIL lines are stored and become the cause line (the ESP space refusal among them)
+    if ! pc=$(hstep upgrade-precheck); then
+      printf '%s\n' "$pc"
+      reason=$(printf '%s\n' "$pc" | sed -n 's/^FAIL //p' | awk 'NR > 1 {printf "; "} {printf "%s", $0}')
+      state_set upg_reason "the upgrade precheck refused this node${reason:+: $reason}"; state_set upg_phase refused
+      info "E3M-FATAL: the upgrade precheck refused this node${reason:+: $reason}"; return $E3M_RC_UPGRADE_REFUSED
+    fi
+    printf '%s\n' "$pc"
+    # C19: the drop-in into the running /etc before the tool merges /etc into the new snapshot (its trial boot then
+    # starts RKE2 labelled); also labels /opt/rke2 now. Not fatal.
+    hstep label-rke2 || info "E3M-LABEL-WARN: label-rke2 failed; the new snapshot may start RKE2 as unconfined_service_t"
+    if ! hstep upgrade; then   # C27: a refusal of the copy step (ESP space, unreadable files) is fatal with its reason
+      if [ "$(state_get upg_phase)" = refused ]; then job_refused_line; return $E3M_RC_FATAL; fi
+      info "E3M-UPGRADE-FAILED: elemental3ctl upgrade failed; the running snapshot is unchanged and the default; retried"; return 1
+    fi
+    job_arm || return $?   # C27
+    info "E3M-UPGRADE-ARMED: reboot into the trial boot of snapshot $(state_get upg_id)"; return $E3M_RC_REBOOT ;;
+  esac
+}
+
+# ==== C16: removal of COS_STATE after a confirmed conversion (never automatic) ============================================
+# commit-prepare (reversible): the old boot loader's configuration stubs on COS_GRUB, which today load the Elemental 1
+# grub.cfg from COS_STATE, are replaced by a stub that chainloads the new ESP's loader (the chainload the e3m menu entry
+# has done on every converted node), and the old OS stops being the default behind it; a unit records every boot.
+# commit (irreversible), after COMMIT_MIN_BOOTS recorded boots: wipe COS_STATE, one partition-table write (COS_STATE
+# deleted, SYSTEM re-made with the same start, GUID, type and name, ending where COS_STATE ended), then the kernel's
+# view and an online btrfs grow. Every stage is recorded in the state file and resumed by the next "commit".
+emit_cos_grub_stub() {
+cat <<'G'
+# e3p C16 commit-prepare: boot the Elemental 3 system on the ESP labelled EFI directly. No file of COS_STATE is read
+# on this path. The previous file is in /usr/local/e3-migration/manifest/commit/cos-grub/ (commit-revert restores it).
+search --no-floppy --label --set=e3esp EFI
+chainloader ($e3esp)/EFI/ELEMENTAL/bootx64.efi
+boot
+# Reached only if the chainload failed: the Elemental 1 configuration on COS_STATE. commit-prepare unset its
+# saved_entry, so it boots the OLD OS: a failed chainload shows as a node that runs Harvester OS again.
+search --no-floppy --label --set=root COS_STATE
+set prefix=($root)/grub2
+configfile ($root)/grub2/grub.cfg
+G
+}
+
+emit_boot_record_sh() {
+cat <<'EOF'
+#!/bin/bash
+# e3p C16: record each boot of this Elemental 3 system once; "e3m-convert commit" counts them.
+STAMP="${E3M_STAMP:-/var/lib/e3m}"
+B=$(cat "${E3M_BOOTID_FILE:-/proc/sys/kernel/random/boot_id}")
+SNAP=$(sed -n 's|.*rootflags=subvol=@/\.snapshots/\([0-9][0-9]*\)/snapshot.*|\1|p' "${E3M_CMDLINE_FILE:-/proc/cmdline}")
+mkdir -p "$STAMP"
+grep -qs "^boot $B " "$STAMP/boots" || echo "boot $B ${SNAP:--} $(date -u +%FT%TZ)" >> "$STAMP/boots"
+EOF
+}
+
+emit_boot_record_service() {
+cat <<'EOF'
+[Unit]
+Description=e3p C16: record this boot (COS_STATE is removed only after recorded boots of this system)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/e3m/boot-record.sh
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+step_record_boot() { E3M_STAMP="$(tp /var/lib/e3m)" bash -c "$(emit_boot_record_sh)"; }
+
+boots_since_prepare() {  # the boots recorded after the last "prepared" line, other than the boot that prepared
+  local f; f=$(tp /var/lib/e3m/boots)
+  [ -f "$f" ] || { echo 0; return 0; }
+  awk -v pb="$(state_get commit_prep_boot)" '$1 == "prepared" {n = 0; seen = 1; next} seen && $1 == "boot" && $2 != pb {n++} END {print n + 0}' "$f"
+}
+
+oem_dir() {  # COS_OEM: /oem on the old OS, the new system's mount point otherwise
+  if [ "$(host_kind)" = elemental1 ]; then tp /oem; else tp "$(cat "$(tp /etc/e3m/oem-mountpoint)" 2>/dev/null || echo /var/lib/e3m/oem)"; fi
+}
+
+# with_cos_grub <function> [args]: run it with COS_GRUB mounted read-write at /run/e3m-cosgrub, unmount in any case
+with_cos_grub() {
+  local dev mnt rc=0; dev=$(part_dev COS_GRUB); mnt=$(tp /run/e3m-cosgrub)
+  [ -n "$dev" ] || die "COS_GRUB not found"
+  mkdir -p "$mnt"; mount -t vfat "$dev" "$mnt" || die "cannot mount COS_GRUB ($dev)"
+  ( set -e; "$@" "$mnt" ) || rc=$?
+  sync; umount "$mnt" || true
+  return $rc
+}
+
+cos_grub_install_stub() {  # <mnt>: prints the number of stubs in place
+  local mnt="$1" bk="$E3M/manifest/commit/cos-grub" f rel n=0
+  for f in "$mnt"/EFI/*/grub.cfg; do
+    [ -f "$f" ] || continue
+    rel=${f#"$mnt"/}
+    if grep -qF "$COMMIT_STUB_MARK" < <(head -1 "$f"); then n=$((n + 1)); continue; fi
+    grep -q COS_STATE "$f" || continue
+    mkdir -p "$bk/$(dirname "$rel")"; [ -f "$bk/$rel" ] || cp "$f" "$bk/$rel"
+    emit_cos_grub_stub > "$f.e3m-new"; mv -f "$f.e3m-new" "$f"; n=$((n + 1))
+  done
+  echo "$n"
+}
+
+cos_grub_restore() {  # <mnt>
+  local mnt="$1" bk="$E3M/manifest/commit/cos-grub" f rel
+  [ -d "$bk" ] || return 0
+  while IFS= read -r f; do
+    rel=${f#"$bk"/}; cp "$f" "$mnt/$rel.e3m-new"; mv -f "$mnt/$rel.e3m-new" "$mnt/$rel"
+  done < <(find "$bk" -type f -name grub.cfg)
+}
+
+step_commit_prepare() {
+  local flag=0 a n S oem
+  for a in "$@"; do case "$a" in --rollback-window-closed) flag=1 ;; *) die "commit-prepare: unknown argument '$a'" ;; esac; done
+  [ "$flag" = 1 ] || die "commit-prepare needs --rollback-window-closed: afterwards a failed boot no longer falls back to the old OS"
+  [ "$(host_kind)" = elemental3 ] || die "commit-prepare runs on the new system; this host is $(host_kind)"
+  [ "$(state_get phase)" = confirmed ] || die "the conversion is not confirmed (state '$(state_get phase)')"
+  [ -f "$(tp /var/lib/e3m/trial-passed)" ] || die "the conversion's trial boot has not passed"
+  case "$(state_get upg_phase)" in armed|upgraded) die "an OS upgrade is under way (state $(state_get upg_phase))" ;; esac
+  case "$(state_get commit_phase)" in ""|reverted|prepared) ;; *) die "commit has started already (state $(state_get commit_phase))" ;; esac
+  [ -f "$(esp_dir)/EFI/ELEMENTAL/bootx64.efi" ] || die "the new ESP has no EFI/ELEMENTAL/bootx64.efi"
+  [ -n "$(part_dev COS_STATE)" ] || die "COS_STATE not found: nothing to prepare for"
+  oem=$(oem_dir); mountpoint -q "$oem" || die "COS_OEM is not mounted at $oem"
+  n=$(with_cos_grub cos_grub_install_stub) || die "writing the stub on COS_GRUB failed"
+  [ "$n" -gt 0 ] || die "no grub.cfg on COS_GRUB names COS_STATE: not the layout commit-prepare knows"
+  S=$(tp /etc/systemd/system); mkdir -p "$(tp /etc/e3m)" "$S/multi-user.target.wants" "$(tp /var/lib/e3m)"
+  emit_boot_record_sh > "$(tp /etc/e3m/boot-record.sh)"; chmod 755 "$(tp /etc/e3m/boot-record.sh)"
+  emit_boot_record_service > "$S/e3m-boot-record.service"; chmod 644 "$S/e3m-boot-record.service"
+  ln -sf ../e3m-boot-record.service "$S/multi-user.target.wants/e3m-boot-record.service"
+  echo "prepared $(boot_id) $(date -u +%FT%TZ)" >> "$(tp /var/lib/e3m/boots)"
+  grub2-editenv "$oem/grubenv" unset saved_entry
+  state_set commit_prep_boot "$(boot_id)"; state_set commit_phase prepared
+  info "E3M-COMMIT-PREPARED: $n stub(s) on COS_GRUB; the old OS is no longer the default behind them. Reboot the node (drained) $COMMIT_MIN_BOOTS times, check it runs Elemental 3 each time, then: commit --rollback-window-closed"
+}
+
+step_commit_revert() {
+  local oem
+  case "$(state_get commit_phase)" in prepared) ;; reverted) info "commit-prepare is reverted already"; return 0 ;;
+    *) die "commit-revert works between commit-prepare and commit (state '$(state_get commit_phase)')" ;; esac
+  oem=$(oem_dir); mountpoint -q "$oem" || die "COS_OEM is not mounted at $oem"
+  with_cos_grub cos_grub_restore || die "restoring COS_GRUB failed"
+  grub2-editenv "$oem/grubenv" set saved_entry=e3m
+  state_set commit_phase reverted
+  info "commit-prepare reverted: COS_GRUB loads COS_STATE's grub.cfg again, whose default is the new system (saved_entry=e3m)"
+}
+
+gpt_part_facts() {  # <prefix> <disk> <num>: the partition as the table ON DISK has it (sgdisk -i), or nothing
+  local o; o=$(sgdisk -i "$3" "$2" 2>/dev/null) || return 0
+  grep -q '^First sector:' <<< "$o" || return 0
+  echo "$1_first=$(sed -n 's/^First sector: \([0-9]*\).*/\1/p' <<< "$o")"
+  echo "$1_last=$(sed -n 's/^Last sector: \([0-9]*\).*/\1/p' <<< "$o")"
+  echo "$1_guid=$(sed -n 's/^Partition unique GUID: \([0-9A-Fa-f-]*\).*/\1/p' <<< "$o")"
+  echo "$1_type=$(sed -n 's/^Partition GUID code: \([0-9A-Fa-f-]*\).*/\1/p' <<< "$o")"
+  echo "$1_name=$(sed -n "s/^Partition name: '\(.*\)'.*/\1/p" <<< "$o")"
+  echo "$1_attrs=$(sed -n 's/^Attribute flags: \([0-9A-Fa-f]*\).*/\1/p' <<< "$o")"
+}
+
+commit_facts_gather() {
+  local sys disk sn st stn ref missing="" x
+  echo "kind=$(host_kind)"; echo "conv_phase=$(state_get phase)"; echo "upg_phase=$(state_get upg_phase)"
+  echo "commit_phase=$(state_get commit_phase)"; echo "boots=$(boots_since_prepare)"
+  echo "rec_state_last=$(state_get commit_state_last)"
+  for x in sgdisk partx wipefs btrfs blkid lsblk findmnt udevadm sfdisk; do command -v "$x" >/dev/null 2>&1 || missing="$missing $x"; done
+  echo "tools_missing=${missing# }"
+  sys=$(part_dev SYSTEM); echo "sys_dev=$sys"
+  [ -n "$sys" ] || return 0
+  disk=$(part_disk "$sys"); sn=$(part_num "$sys")
+  echo "disk=$disk"; echo "pttype=$(blkid -o value -s PTTYPE "$disk" || true)"
+  echo "lbs=$(cat "/sys/class/block/$(basename "$disk")/queue/logical_block_size" 2>/dev/null)"
+  echo "sys_num=$sn"; gpt_part_facts sys "$disk" "$sn"
+  echo "root_on_system=$([ "$(findmnt -no SOURCE / | sed 's/\[.*//')" = "$sys" ] && echo 1 || echo 0)"
+  echo "root_fstype=$(findmnt -no FSTYPE /)"
+  stn=$(state_get commit_state_num); st=$(state_get commit_state_dev)
+  if [ -z "$stn" ]; then st=$(part_dev COS_STATE); if [ -n "$st" ]; then stn=$(part_num "$st"); fi; fi
+  echo "state_dev=$st"; echo "state_num=$stn"
+  [ -z "$stn" ] || gpt_part_facts state "$disk" "$stn"
+  echo "state_mounted=$([ -n "$st" ] && [ -b "$st" ] && findmnt -S "$st" >/dev/null && echo 1 || echo 0)"
+  # the first sector of the partition after COS_STATE (or after SYSTEM once COS_STATE is gone)
+  ref=$(gpt_part_facts x "$disk" "${stn:-0}" | sed -n 's/^x_last=//p'); [ -n "$ref" ] || ref=$(gpt_part_facts x "$disk" "$sn" | sed -n 's/^x_last=//p')
+  echo "next_first=$(sgdisk -p "$disk" 2>/dev/null | awk -v r="${ref:-0}" '$1 ~ /^[0-9]+$/ && $2 > r {if (m == "" || $2 < m) m = $2} END {print m}')"
+}
+
+commit_eval() {  # <facts-file>: prints mode=remove|grow|done and one "FAIL ..." per refusal; returns 1 on any
+  local f="$1" fails=0 k v mode=""
+  local kind="" conv_phase="" upg_phase="" commit_phase="" boots="" rec_state_last="" tools_missing="" sys_dev="" disk=""
+  local pttype="" lbs="" sys_num="" sys_first="" sys_last="" sys_guid="" sys_type="" sys_name="" sys_attrs=""
+  local root_on_system="" root_fstype="" state_dev="" state_first="" state_last="" state_mounted="" next_first="" flag=""
+  # shellcheck disable=SC2034  # facts accepted, not judged
+  local state_num="" state_guid="" state_type="" state_name="" state_attrs=""
+  while IFS='=' read -r k v; do
+    case "$k" in
+      kind|conv_phase|upg_phase|commit_phase|boots|rec_state_last|tools_missing|sys_dev|disk|pttype|lbs|sys_num|sys_first|\
+      sys_last|sys_guid|sys_type|sys_name|sys_attrs|root_on_system|root_fstype|state_dev|state_num|state_first|state_last|\
+      state_guid|state_type|state_name|state_attrs|state_mounted|next_first|flag) printf -v "$k" '%s' "$v" ;;
+      ''|'#'*) ;;
+      *) echo "FAIL unknown fact '$k'"; fails=1 ;;
+    esac
+  done < "$f"
+  no() { echo "FAIL $*"; fails=1; }
+  if [ "$commit_phase" = "done" ]; then echo "mode=done"; return 0; fi
+  [ "$flag" = 1 ] || no "the rollback window is not declared closed (--rollback-window-closed)"
+  [ "$kind" = elemental3 ] || no "this host does not run Elemental 3 (kind '$kind')"
+  [ "$conv_phase" = confirmed ] || no "the conversion is not confirmed (state '$conv_phase')"
+  case "$upg_phase" in armed|upgraded) no "an OS upgrade is under way (state $upg_phase)" ;; esac
+  case "$commit_phase" in prepared|removing|gpt-written) ;; *) no "commit-prepare has not run (commit state '$commit_phase')" ;; esac
+  [[ "$boots" =~ ^[0-9]+$ ]] && [ "$boots" -ge "$COMMIT_MIN_BOOTS" ] || no "$boots boot(s) of this system recorded since commit-prepare; $COMMIT_MIN_BOOTS needed"
+  [ -n "$sys_dev" ] || no "SYSTEM not found"
+  [ "$pttype" = gpt ] || no "$disk is not GPT"
+  [ "$lbs" = 512 ] || no "only 512-byte logical sectors handled"
+  [ "$root_on_system" = 1 ] && [ "$root_fstype" = btrfs ] || no "/ is not the btrfs on SYSTEM"
+  [[ "$sys_first" =~ ^[0-9]+$ && "$sys_last" =~ ^[0-9]+$ ]] || no "SYSTEM's sectors unreadable from the partition table"
+  [ -n "$sys_guid" ] && [ -n "$sys_type" ] || no "SYSTEM's GUIDs unreadable from the partition table"
+  [[ "$sys_attrs" =~ ^0*$ ]] || no "SYSTEM has attribute flags $sys_attrs (not handled)"
+  [ -z "$tools_missing" ] || no "tools missing on the host: $tools_missing"
+  if [ -n "$state_first" ]; then
+    mode=remove
+    [ "$state_mounted" = 0 ] || no "COS_STATE is mounted"
+    [[ "$state_last" =~ ^[0-9]+$ ]] || no "COS_STATE's sectors unreadable"
+    if [[ "$sys_last" =~ ^[0-9]+$ && "$state_first" =~ ^[0-9]+$ ]]; then
+      [ $((sys_last + 1)) -eq "$state_first" ] || no "COS_STATE does not directly follow SYSTEM"
+    fi
+    if [[ "$next_first" =~ ^[0-9]+$ && "$state_last" =~ ^[0-9]+$ ]]; then [ "$state_last" -lt "$next_first" ] || no "COS_STATE overlaps the next partition"; fi
+    [ "$commit_phase" != gpt-written ] || no "state gpt-written but COS_STATE is still in the partition table"
+  elif [ -n "$rec_state_last" ] && [ "$sys_last" = "$rec_state_last" ]; then
+    mode=grow
+    case "$commit_phase" in removing|gpt-written) ;; *) no "SYSTEM already ends where COS_STATE ended, but commit state is '$commit_phase'" ;; esac
+  else
+    no "COS_STATE is not in the partition table and SYSTEM does not end where COS_STATE ended (SYSTEM last sector '$sys_last', recorded '$rec_state_last')"
+  fi
+  echo "mode=$mode"
+  return $fails
+}
+
+step_commit_check() {
+  local ff="" tmp="" flag=0 rc=0
+  while [ $# -gt 0 ]; do case "$1" in --facts) ff="${2:?--facts FILE}"; shift 2 ;; --rollback-window-closed) flag=1; shift ;; *) die "commit-check: '$1'" ;; esac; done
+  if [ -z "$ff" ]; then tmp=$(mktemp); commit_facts_gather > "$tmp"; echo "flag=$flag" >> "$tmp"; ff=$tmp; fi
+  commit_eval "$ff" || rc=1
+  [ -z "$tmp" ] || rm -f "$tmp"
+  [ $rc = 0 ] && echo "COMMIT CHECK PASS" || echo "COMMIT CHECK REFUSED"
+  return $rc
+}
+
+step_commit() {
+  local flag=0 a ff mode d disk sys_dev sys_num sys_first sys_guid sys_type sys_name st_dev st_num st_first st_last m want gt  # C18: gt
+  for a in "$@"; do case "$a" in --rollback-window-closed) flag=1 ;; *) die "commit: unknown argument '$a'" ;; esac; done
+  ff=$(mktemp); commit_facts_gather > "$ff"; echo "flag=$flag" >> "$ff"
+  if ! commit_eval "$ff" > "$ff.out"; then cat "$ff.out" >&2; rm -f "$ff" "$ff.out"; die "commit refused (nothing changed by this call)"; fi
+  mode=$(sed -n 's/^mode=//p' "$ff.out")
+  disk=$(facts_get disk "$ff"); sys_dev=$(facts_get sys_dev "$ff"); sys_num=$(facts_get sys_num "$ff")
+  if [ "$mode" = remove ] && [ -z "$(state_get commit_state_num)" ]; then   # the plan, recorded once, before any change
+    state_set commit_state_dev "$(facts_get state_dev "$ff")"; state_set commit_state_num "$(facts_get state_num "$ff")"
+    state_set commit_state_first "$(facts_get state_first "$ff")"; state_set commit_state_last "$(facts_get state_last "$ff")"
+    state_set commit_sys_first "$(facts_get sys_first "$ff")"; state_set commit_sys_guid "$(facts_get sys_guid "$ff")"
+    state_set commit_sys_type "$(facts_get sys_type "$ff")"; state_set commit_sys_name "$(facts_get sys_name "$ff")"
+  fi
+  rm -f "$ff" "$ff.out"
+  st_dev=$(state_get commit_state_dev); st_num=$(state_get commit_state_num); st_first=$(state_get commit_state_first)
+  st_last=$(state_get commit_state_last); sys_first=$(state_get commit_sys_first); sys_guid=$(state_get commit_sys_guid)
+  sys_type=$(state_get commit_sys_type); sys_name=$(state_get commit_sys_name)
+  case "$mode" in
+  done) info "commit is done already (COS_STATE removed, SYSTEM grown)"; return 0 ;;
+  remove)
+    d="$E3M/manifest/commit"; mkdir -p "$d"
+    # ---- reversible part: copies of the partition table and of COS_STATE's small files (not the OS images)
+    [ -f "$d/gpt-before.bin" ] || sgdisk --backup="$d/gpt-before.bin" "$disk" >/dev/null
+    [ -f "$d/sfdisk-before.txt" ] || sfdisk -d "$disk" > "$d/sfdisk-before.txt"
+    if [ ! -d "$d/cos-state" ] && blkid -L COS_STATE >/dev/null 2>&1; then
+      m=$(tp /run/e3m-cosstate); mkdir -p "$m" "$d/cos-state.new"
+      mount -o ro "$st_dev" "$m" || die "cannot mount COS_STATE read-only for the copy (nothing changed)"
+      for a in grub2 grubcustom grub_oem_env grub_boot_assessment boot_assessment state.yaml; do
+        if [ -e "$m/$a" ]; then cp -a "$m/$a" "$d/cos-state.new/" || { umount "$m"; die "copying $a from COS_STATE failed (nothing changed)"; }; fi
+      done
+      umount "$m"; mv "$d/cos-state.new" "$d/cos-state"
+    fi
+    # ---- irreversible part: from here the old OS cannot boot. Until the btrfs grow below, gpt-before.bin
+    # (sgdisk --load-backup) and the wipefs backups in $d bring COS_STATE back by hand (README section 2.3).
+    state_set commit_phase removing
+    info "E3M-COMMIT-REMOVING: COS_STATE $st_dev (partition $st_num, sectors $st_first-$st_last) is removed; SYSTEM grows to sector $st_last"
+    if [ -b "$st_dev" ]; then HOME="$d" wipefs -a --backup "$st_dev" >/dev/null || die "wipefs of $st_dev failed (state removing; run commit again)"; fi
+    sgdisk --delete="$st_num" --delete="$sys_num" \
+           --new="$sys_num:$sys_first:$st_last" --typecode="$sys_num:$sys_type" \
+           --change-name="$sys_num:$sys_name" --partition-guid="$sys_num:$sys_guid" "$disk" \
+      || die "writing the partition table failed (state removing; run commit again: it reads the table on disk)"
+    state_set commit_phase gpt-written
+    ;&
+  grow)
+    partx -u "$disk" || true
+    udevadm settle || true
+    want=$((st_last - sys_first + 1))
+    [ "$(part_size "$sys_dev")" = "$want" ] || die "the kernel still has the old size of SYSTEM ($(part_size "$sys_dev") sectors, want $want); the table on disk is written: reboot the node (drained), then run commit again"
+    # C18 (fix 3): "/" is a read-only snapshot ("unable to resize '/': Read-only file system", L12d-2 [run]); grow the
+    # filesystem through one of its writable mounts (the deployment's rwVolumes: /var, /etc, ...)
+    gt=$(grow_target "$sys_dev") || die "no writable mount of $sys_dev found to grow its btrfs (state gpt-written; run commit again)"
+    btrfs filesystem resize max "$gt" || die "btrfs could not grow $sys_dev through $gt (state gpt-written; run commit again)"
+    state_set commit_phase "done"
+    btrfs filesystem usage -b / 2>/dev/null | sed -n '1,6p' || true
+    info "E3M-COMMIT-DONE: COS_STATE removed, SYSTEM is $((want / SECTORS_PER_MIB)) MiB" ;;
+  *) die "commit: unknown mode '$mode'" ;;
+  esac
+}
+
+# C18 (fix 3): grow_target <device>: a mount point whose source is a subvolume of <device> and that is mounted rw
+grow_target() {
+  local p src opts
+  for p in / /var /etc /root /home /srv; do
+    src=$(findmnt -n -o SOURCE --mountpoint "$p" 2>/dev/null); opts=$(findmnt -n -o OPTIONS --mountpoint "$p" 2>/dev/null)
+    [ -n "$src" ] && [ "${src%%\[*}" = "$1" ] || continue
+    case ",$opts," in *,rw,*) echo "$p"; return 0 ;; esac
+  done
+  return 1
+}
+
+# ==== stage, run, job =====================================================================================================
+stage_self() {  # this file to <staging>/bin, so that host steps and the new system can run it
+  local d; d=$(hpath "$E3M"); mkdir -p "$d/bin"
+  [ "$(realpath "$0")" = "$(realpath -m "$d/bin/e3m-convert")" ] || install -m 755 "$0" "$d/bin/e3m-convert"
+}
+
+step_stage() {
+  local d tool="${E3M_TOOL:-}"
+  d=$(hpath "$E3M"); stage_self
+  if [ -z "$tool" ]; then tool=$(command -v elemental3ctl || true); fi
+  [ -n "$tool" ] && [ -x "$tool" ] || die "elemental3ctl not found (E3M_TOOL)"
+  install -m 755 "$tool" "$d/elemental3ctl"
+  info "staged elemental3ctl (sha256 $(sha256sum "$d/elemental3ctl" | cut -c1-16)...) and e3m-convert in $d"
+}
+
+# hstep <step> [args]: a host step, from here
+hstep() {
+  if on_host; then "$(realpath "$0")" "$@"
+  else nsenter -t 1 -m -u -i -n -- env HOST_DIR= "$E3M/bin/e3m-convert" "$@"; fi
+}
+
+# fetch_extension: download the host extension HERE and hand prepare a file:// URL. In Harvester's upgrade container the
+# release's URL names the upgrade repo's Service, which the host's resolver (prepare runs in the host's namespaces)
+# cannot resolve. L12a's prepare fetched from the helper VM's IP. The checksum is verified here and again in prepare.
+fetch_extension() {
+  local d
+  case "${SYSEXT_URL:-}" in http://*|https://*) ;; *) return 0 ;; esac
+  on_host && return 0
+  : "${SYSEXT_SHA256:?SYSEXT_SHA256 is not set}"
+  d=$(hpath "$E3M/download"); mkdir -p "$d"
+  curl -fsS --retry 3 -o "$d/harvester-host.raw" "$SYSEXT_URL"
+  echo "$SYSEXT_SHA256  $d/harvester-host.raw" | sha256sum -c -
+  SYSEXT_URL="file://$E3M/download/harvester-host.raw"; export SYSEXT_URL
+}
+
+step_run() {
+  step_stage
+  fetch_extension
+  hstep precheck
+  hstep repartition          # with EFI/SYSTEM present (a retry) it re-creates their filesystems, as L12a's job did
+  hstep prepare
+  step_install
+  hstep handover "${E3M_HANDOVER_MODE:-grub}"
+}
+
+# job: what upgrade_os runs when the release targets Elemental 3. Idempotent; called again after every reboot of the node
+# (the job's pod is replaced after the reboot in the two-pass flow, see lab/c14/README.md).
+#   exit 0   node done (new system, trial passed, confirmed)
+#   exit 10  armed: reboot the node now
+#   exit 3   fatal: precheck refused, or the node came back on the old OS; the caller must not retry
+#   other    a retryable error before the hand-over (the old OS is unchanged and stays the default)
+step_job() {
+  local kind phase now waited=0 wait_max
+  kind=$(host_kind); phase=$(state_get phase); now=$(boot_id)
+  info "job: host=$kind state=${phase:-none} boot=$now"
+  case "$kind" in
+  elemental3)
+    # C16: an upgrade under way, or a release that names another OS than this host runs: upgrade (J-UPGRADE-11)
+    case "$(state_get upg_phase)" in armed|upgraded) job_upgrade; return ;; esac
+    if [ -n "${E3M_TARGET_OS:-}" ] && [ "$(host_os_name)" != "$E3M_TARGET_OS" ]; then job_upgrade; return; fi
+    wait_max="${E3M_JOB_WAIT:-$(( ${E3M_TRIAL_TIMEOUT:-900} + 300 ))}"
+    until [ -f "$(hpath /var/lib/e3m/trial-passed)" ]; do
+      [ -f "$(hpath /var/lib/e3m/trial-failed)" ] && { info "trial failed on this boot; the watchdog reboots to the old OS"; return 1; }
+      [ "$waited" -ge "$wait_max" ] && { info "trial not passed after $waited s"; return 1; }
+      sleep 10; waited=$((waited + 10))
+    done
+    if [ "$phase" != confirmed ]; then hstep confirm "${E3M_HANDOVER_MODE:-grub}"; fi
+    # C15: also repairs a node converted by the C14 version (its agent was not enabled); a failure is retried
+    hstep carry-units || { info "E3M-CARRY-FAILED: rancher-system-agent could not be enabled; Rancher cannot apply plans to this node"; return 1; }
+    hstep label-rke2 || info "E3M-LABEL-WARN: label-rke2 failed; RKE2 may run as unconfined_service_t after its next start"   # C19
+    hstep carry-time || info "E3M-TIME-WARN: carry-time failed; time sync not configured from the old OS's servers"   # C16
+    hstep status || true
+    info "E3M-NODE-DONE"; return 0 ;;
+  elemental1)
+    case "$phase" in
+    armed)
+      if [ "$(state_get boot_id)" != "$now" ]; then
+        state_set phase rolled-back
+        info "E3M-ROLLED-BACK: the node was armed on boot $(state_get boot_id) and runs the OLD OS on boot $now"
+        return $E3M_RC_FATAL
+      fi
+      hstep handover "${E3M_HANDOVER_MODE:-grub}"; return $E3M_RC_REBOOT ;;           # armed, the reboot did not happen yet
+    rolled-back|refused) info "E3M-FATAL: state $phase; run 'e3m-convert clear' on the node for a new attempt"; return $E3M_RC_FATAL ;;
+    confirmed) info "E3M-FATAL: confirmed earlier but the node runs the old OS (not undone with e3m-convert undo)"; return $E3M_RC_FATAL ;;
+    ""|cleared|undone) ;;
+    *) info "E3M-FATAL: unknown state '$phase'"; return $E3M_RC_FATAL ;;
+    esac
+    step_stage
+    if ! hstep precheck; then state_set phase refused; info "E3M-FATAL: precheck refused this node"; return $E3M_RC_FATAL; fi
+    fetch_extension
+    hstep repartition
+    hstep prepare
+    step_install
+    state_set boot_id "$now"; state_set phase armed
+    hstep handover "${E3M_HANDOVER_MODE:-grub}"
+    info "E3M-ARMED: reboot into the trial boot of the new system"
+    return $E3M_RC_REBOOT ;;
+  *) info "E3M-FATAL: cannot tell the OS of this host from its kernel command line"; return $E3M_RC_FATAL ;;
+  esac
+}
+
+# check_args <step> [args]: refuse a malformed call before anything runs (also before the root check)
+check_args() {
+  local step="$1"; shift
+  local bad=0 a
+  case "$step" in
+    prepare|status|clear|facts|install|stage|run|job|carry-units) [ $# = 0 ] || bad=1 ;;
+    carry-time|stage-os|upgrade|upgrade-arm|upgrade-confirm|clear-upgrade|commit-revert|record-boot|reboot) [ $# = 0 ] || bad=1 ;;  # C16
+    label-rke2) [ $# = 0 ] || bad=1 ;;  # C19
+    upgrade-rollback) [ $# = 0 ] || { [ $# = 1 ] && [ "$1" = --reboot ]; } || bad=1 ;;                                    # C16
+    commit-prepare|commit) [ $# = 0 ] || { [ $# = 1 ] && [ "$1" = --rollback-window-closed ]; } || bad=1 ;;              # C16
+    commit-check) while [ $# -gt 0 ]; do case "$1" in --rollback-window-closed) shift ;;                                   # C16
+                    --facts) [ $# -ge 2 ] || { bad=1; break; }; shift 2 ;; *) bad=1; break ;; esac; done ;;
+    precheck|upgrade-precheck) [ $# = 0 ] || { [ $# = 2 ] && [ "$1" = --facts ]; } || bad=1 ;;
+    repartition) [ $# = 0 ] || { [ $# = 1 ] && [ "$1" = --dry-run ]; } || bad=1 ;;
+    handover|confirm) [ $# = 0 ] || { [ $# = 1 ] && { [ "$1" = grub ] || [ "$1" = efi ]; }; } || bad=1 ;;
+    undo) [ $# -le 2 ] || bad=1; for a in "$@"; do case "$a" in grub|efi|--reboot) ;; *) bad=1 ;; esac; done ;;
+  esac
+  [ $bad = 0 ] || { echo "e3m-convert: bad arguments for '$step': $*" >&2; usage >&2; exit 2; }
+}
+
+# ==== main ================================================================================================================
+main() {
+  local step="${1:-}"; [ $# -gt 0 ] && shift
+  case "$step" in
+    "") usage >&2; exit 2 ;;
+    -h|--help|help) usage ;;
+    print-file)
+      case "${1:-}" in
+        watchdog.sh) emit_watchdog_sh ;; e3m-watchdog.service) emit_watchdog_service ;;
+        ensure-sysext.service) emit_ensure_sysext_service ;; config.sh) emit_config_sh ;;
+        grubcustom) emit_grubcustom_entry ;; e3m-relabel-adopted.service) render_relabel_unit ;;
+        upgrade-watchdog.sh) emit_upgrade_watchdog_sh ;; e3m-upgrade-watchdog.service) emit_upgrade_watchdog_service ;;  # C16
+        cos-grub-stub) emit_cos_grub_stub ;; boot-record.sh) emit_boot_record_sh ;; e3m-boot-record.service) emit_boot_record_service ;;
+        *) die "print-file: unknown file '${1:-}'" ;;
+      esac ;;
+    # C16: the new host steps from carry-time on
+    # C19: label-rke2 (the line below)
+    label-rke2|\
+    precheck|facts|repartition|prepare|handover|confirm|undo|status|clear|carry-units|\
+    carry-time|upgrade-precheck|upgrade|upgrade-arm|upgrade-confirm|upgrade-rollback|clear-upgrade|\
+    commit-prepare|commit-check|commit|commit-revert|record-boot|reboot)
+      check_args "$step" "$@"
+      if ! on_host; then stage_self; exec nsenter -t 1 -m -u -i -n -- env HOST_DIR= "$E3M/bin/e3m-convert" "$step" "$@"; fi
+      if [ "$(id -u)" != 0 ] && [ "$step" != facts ] && ! { [ "$step" = precheck ] && [ "${1:-}" = --facts ]; } && # C16
+         ! { [ "$step" = upgrade-precheck ] && [ "${1:-}" = --facts ]; } && ! { [ "$step" = commit-check ] && [[ " $* " == *" --facts "* ]]; }; then
+        die "$step must run as root"
+      fi
+      case "$step" in
+        precheck) step_precheck "$@" ;; facts) step_facts ;; repartition) step_repartition "$@" ;;
+        prepare) step_prepare ;; handover) step_handover "$@" ;; confirm) step_confirm "$@" ;;
+        undo) step_undo "$@" ;; status) step_status ;; clear) step_clear ;;
+        carry-units) step_carry_units ;;
+        label-rke2) step_label_rke2 ;;   # C19
+        carry-time) step_carry_time ;; upgrade-precheck) step_upgrade_precheck "$@" ;; upgrade) step_upgrade ;;      # C16
+        upgrade-arm) step_upgrade_arm ;; upgrade-confirm) step_upgrade_confirm ;; upgrade-rollback) step_upgrade_rollback "$@" ;;
+        clear-upgrade) step_clear_upgrade ;; commit-prepare) step_commit_prepare "$@" ;; commit-check) step_commit_check "$@" ;;
+        commit) step_commit "$@" ;; commit-revert) step_commit_revert ;; record-boot) step_record_boot ;; reboot) step_reboot ;;
+      esac ;;
+    install|stage|run|job|stage-os) check_args "$step" "$@"   # C16: stage-os
+      case "$step" in install) step_install ;; stage) step_stage ;; run) step_run ;; job) step_job ;; stage-os) step_stage_os ;; esac ;;  # C16
+    *) echo "e3m-convert: unknown step '$step'" >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+[ "${E3M_SOURCE_ONLY:-0}" = 1 ] || main "$@"

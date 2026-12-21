@@ -22,8 +22,14 @@ fi
 
 cp ../../bin/upgrade-helper .
 cp ../../bin/harvester-installer .
+# The Elemental 3 tool is a build input as well; ELEMENTAL3CTL names the binary (default bin/elemental3ctl)
+cp "${ELEMENTAL3CTL:-../../bin/elemental3ctl}" elemental3ctl
 
 BUILD_ARGS="--build-arg ARCH=${ARCH}"
+# E3M_OS_IMAGE overrides the Elemental 3 OS image the upgrade image carries (Dockerfile default otherwise)
+if [ -n "${E3M_OS_IMAGE:-}" ]; then
+    BUILD_ARGS="${BUILD_ARGS} --build-arg E3M_OS_IMAGE=${E3M_OS_IMAGE}"
+fi
 
 docker build -f ${DOCKERFILE} ${BUILD_ARGS} -t ${IMAGE} .
 echo Built ${IMAGE}
