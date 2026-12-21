@@ -7,6 +7,26 @@ UPGRADE_TMP_DIR=$HOST_DIR/usr/local/upgrade_tmp
 STATE_DIR=$HOST_DIR/run/initramfs/cos-state
 MAX_PODS=200
 
+# stop_node_upgrade CAUSE
+# Ends this node job as failed and asks that it is not retried. Use it only when retrying cannot help and the node
+# runs the OS it ran before this job, for example when the new OS failed to boot and the node came back on the
+# previous one. CAUSE (one line) becomes the container's termination message (/dev/termination-log, Kubernetes default
+# terminationMessagePolicy File); the controller shows it in the node's upgrade status. With a controller that passes
+# HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE, the container exits with that code (through do_upgrade_node.sh) and the
+# Job fails at once. Without it, the job exits 1 as before and do_upgrade_node.sh does not retry it in the container.
+stop_node_upgrade()
+{
+  local cause="$1"
+  echo "[ERROR] the upgrade of this node stops and must not be retried: $cause"
+  printf '%s\n' "$cause" > /dev/termination-log || echo "could not write /dev/termination-log"
+  if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ] && [ -n "$UPGRADE_NODE_NO_RETRY_FILE" ]; then
+    touch "$UPGRADE_NODE_NO_RETRY_FILE"
+    exit "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE"
+  fi
+  touch /tmp/skip-retry-with-fail
+  exit 1
+}
+
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
 
@@ -675,7 +695,6 @@ set_nic_names_by_mac_address() {
 #     boot; a node that comes back on the previous system stays "Waiting Reboot" (the controller cannot tell).
 # Harvester's done criterion is unchanged: the node's osImage must equal the release's "os".
 E3M_CONVERT="${E3M_CONVERT:-/usr/local/bin/e3m-convert}"
-E3M_SKIP_RETRY_FILE="${E3M_SKIP_RETRY_FILE:-/tmp/skip-retry-with-fail}"
 
 e3m_reboot_host_and_wait()
 {
@@ -687,17 +706,16 @@ e3m_reboot_host_and_wait()
   exit 1
 }
 
-# Before every exit 3, one cause line into the container's termination message (/dev/termination-log, Kubernetes
-# default terminationMessagePolicy File), so that `kubectl describe pod` and the pod status show why the node job
-# stopped. The line is e3m-convert's last cause line, the node and the next step.
+# The cause line for stop_node_upgrade when e3m-convert exits 3: e3m-convert's last cause line, the node and the next
+# step.
 E3M_JOB_OUT="${E3M_JOB_OUT:-/tmp/e3m-job.out}"
-e3m_termination_line()
+e3m_stop_message()
 {
   local cause
   cause=$(grep -E 'E3M-(UPGRADE-ROLLED-BACK|ROLLED-BACK|FATAL)' "$E3M_JOB_OUT" 2>/dev/null | tail -1 | sed -E 's/^\[[0-9:]+\] //' | cut -c1-600)
   [ -n "$cause" ] || cause="e3m-convert job exited 3 without an E3M cause line"
-  printf '%s | node %s | the upgrade of this node stopped and is not retried; check the node, run e3m-convert clear-upgrade on it, then start a new Upgrade\n' \
-    "$cause" "${HARVESTER_UPGRADE_NODE_NAME:-$(hostname)}" > /dev/termination-log || echo "e3m: could not write /dev/termination-log"
+  printf '%s | node %s | the upgrade of this node stopped and is not retried; check the node, run e3m-convert clear-upgrade on it, then start a new Upgrade' \
+    "$cause" "${HARVESTER_UPGRADE_NODE_NAME:-$(hostname)}"
 }
 
 e3m_upgrade_os()
@@ -718,11 +736,9 @@ e3m_upgrade_os()
     10)
       if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi ;;
     3)
-      # do_upgrade_node.sh honours this file and does not retry; the Job then fails when its backoff limit is reached
+      # the node runs the OS it ran before this job: the Job fails without retry and the upgrade stops
       echo "e3m: FATAL: the precheck refused this node, or it came back on the old OS; the upgrade must stop"
-      touch "$E3M_SKIP_RETRY_FILE"
-      e3m_termination_line
-      exit 3 ;;
+      stop_node_upgrade "$(e3m_stop_message)" ;;
     *)
       echo "e3m: e3m-convert job failed with $rc before the hand-over; the old OS is unchanged; retried"
       exit "$rc" ;;
