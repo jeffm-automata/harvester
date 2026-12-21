@@ -218,7 +218,7 @@ clean:
 	$(BANNER)
 	@rm -rf $(ROOT)/bin
 	@rm -f $(ROOT)/package/harvester $(ROOT)/package/harvester-webhook
-	@rm -f $(ROOT)/package/upgrade/upgrade-helper $(ROOT)/package/upgrade/harvester-installer
+	@rm -f $(ROOT)/package/upgrade/upgrade-helper $(ROOT)/package/upgrade/harvester-installer $(ROOT)/package/upgrade/elemental3ctl
 	@rm -rf $(ROOT)/package/upgrade/addons
 	@rm -rf $(ROOT)/dist/prepare-addons
 	@rm -rf $(ROOT)/dist/artifacts $(ROOT)/dist/harvester-cluster-repo
