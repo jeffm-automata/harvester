@@ -135,10 +135,12 @@ usage: e3m-convert <step> [options]
   record-boot               C16: record this boot (the e3m-boot-record unit runs the same logic)
   reboot                    C16: reboot this (drained) node in 5 s (lab runs: no SSH)
   clear                     allow a new attempt after a rolled-back or refused one (state -> cleared)
+  lab-break <norke2 [timeout]|off>   LAB ONLY: the next "run"/"job" installs a system that never starts RKE2
+  lab-break initrd          C27, LAB ONLY: the next OS upgrade's shared initrd is zeroed after elemental3ctl (off restores)
   stage                     copy elemental3ctl and this file to /usr/local/e3-migration
   job                       the step Harvester's upgrade_os calls (state machine; exit 0 done, 10 reboot, 3 fatal)
   print-file <name>         print an embedded file (watchdog.sh, e3m-watchdog.service, ensure-sysext.service, config.sh)
-Environment: E3_IMAGE, SYSEXT_URL, SYSEXT_SHA256, E3M_ENFORCING (1), E3M_TRIAL_TIMEOUT (900),
+Environment: E3_IMAGE, SYSEXT_URL, SYSEXT_SHA256, E3M_ENFORCING (1), E3M_BREAK, E3M_TRIAL_TIMEOUT (900),
   E3M_HANDOVER_MODE (grub), E3M_TOOLROOT, E3M_TOOL, E3M_AUTO_CONFIRM (0), E3M_JOB_WAIT (trial timeout + 300), HOST_DIR,
   C16: E3M_TARGET_OS (the release's "os"), E3M_UPGRADE_TREE (default E3M_TOOLROOT), E3M_UPGRADE_MARGIN_MIB (512)
   L31: E3M_TRIAL_ROOT_WAIT (300). C27: E3M_ESP_SLACK_MIB (16), E3M_PREV_KEEP_OLDER (0)
@@ -243,9 +245,14 @@ chmod 444 /etc/machine-id; chmod 644 /etc/hostname /etc/hosts
 chmod 700 /root/.ssh; chown -R root:root /root/.ssh /etc/ssh /etc/NetworkManager
 chmod 600 /etc/ssh/ssh_host_*_key /etc/NetworkManager/system-connections/* 2>/dev/null || true
 systemctl enable sshd.service NetworkManager.service e3m-watchdog.service
-systemctl enable "$(cat /etc/e3m/rke2-unit)"
-# C15: the other units the old OS had enabled (prepare lists them; rancher-system-agent)
-if [ -s /etc/e3m/carry-enable ]; then
+if [ "$(cat /etc/e3m/break)" = norke2 ]; then
+    echo "E3M_BREAK=norke2: RKE2 is NOT enabled in the new system (rollback run)"
+else
+    systemctl enable "$(cat /etc/e3m/rke2-unit)"
+fi
+# C15: the other units the old OS had enabled (prepare lists them; rancher-system-agent). Not in a norke2 trial: the
+# agent would apply the node's plan and start RKE2.
+if [ "$(cat /etc/e3m/break)" != norke2 ] && [ -s /etc/e3m/carry-enable ]; then
     xargs -r systemctl enable < /etc/e3m/carry-enable
 fi
 # C16: the NTP servers the old OS applied (prepare: /etc/e3m/ntp-servers; Harvester's yip stage wrote them for
@@ -603,7 +610,7 @@ UNIT
 }
 
 step_prepare() {
-  local E3M_TRIAL_TIMEOUT="${E3M_TRIAL_TIMEOUT:-900}" E3M_ENFORCING="${E3M_ENFORCING:-1}"
+  local E3M_BREAK="${E3M_BREAK:-}" E3M_TRIAL_TIMEOUT="${E3M_TRIAL_TIMEOUT:-900}" E3M_ENFORCING="${E3M_ENFORCING:-1}"
   local EFI_DEV SYS_DEV DISK O S LH RKE2_UNIT d u f
   : "${SYSEXT_URL:?SYSEXT_URL (http/https URL of harvester-host.raw) is not set}" "${SYSEXT_SHA256:?SYSEXT_SHA256 is not set}"
   EFI_DEV=$(part_dev EFI); SYS_DEV=$(part_dev SYSTEM)
@@ -668,6 +675,7 @@ step_prepare() {
   systemctl is-enabled --quiet rke2-server.service 2>/dev/null || { systemctl is-enabled --quiet rke2-agent.service 2>/dev/null && RKE2_UNIT=rke2-agent.service; }
   echo "$RKE2_UNIT" > "$O/etc/e3m/rke2-unit"
   echo "E3M_TRIAL_TIMEOUT=$E3M_TRIAL_TIMEOUT" > "$O/etc/e3m/env"
+  echo "$E3M_BREAK" > "$O/etc/e3m/break"
 
   # ---- post-install hook (verbatim)
   emit_config_sh > "$E3M/config.sh"; chmod +x "$E3M/config.sh"
@@ -871,6 +879,7 @@ step_carry_units() {
   local old="${E3M_TEST_ROOT:-}$OLD_ETC_SYSTEMD" here="${E3M_TEST_ROOT:-}/etc/systemd/system" u b added units=""
   [ "$(host_kind)" = elemental3 ] || die "carry-units runs on the new system; this host is $(host_kind)"
   [ -d "$old/system" ] || die "the old OS's /etc/systemd is not at $old (COS_PERSISTENT not mounted?)"
+  if [ "$(cat "${E3M_TEST_ROOT:-}/etc/e3m/break" 2>/dev/null)" = norke2 ]; then info "LAB break switch norke2: no unit carried"; return 0; fi
   units=$(carry_list "$old" "$E3M/manifest/old-unit-state.txt")
   [ -n "$units" ] || { info "carry-units: none of '$CARRY_ENABLE_UNITS' was enabled on the old OS; nothing to do"; return 0; }
   for u in $units; do
@@ -888,7 +897,27 @@ step_carry_units() {
   done
 }
 
-step_clear() { state_set phase cleared; info "state cleared; a new attempt converts again"; }
+step_clear() { state_set phase cleared; rm -f "$E3M/lab-break"; info "state cleared; a new attempt converts again"; }
+
+step_lab_break() {
+  case "${1:-}" in
+    norke2) echo "norke2 ${2:-900}" > "$E3M/lab-break"; info "LAB: the next conversion on $(hostname) installs a system without RKE2 (trial timeout ${2:-900} s)" ;;
+    initrd) echo "initrd 900" > "$E3M/lab-break"; info "LAB: the next OS upgrade on $(hostname) gets a broken shared initrd right after elemental3ctl (C27)" ;;   # C27
+    off) rm -f "$E3M/lab-break"; info "LAB: break switch removed"; lab_break_initrd_restore ;;   # C27: and the initrd put back
+    *) die "lab-break: norke2 [timeout] | initrd | off" ;;   # C27: initrd
+  esac
+}
+
+# The lab break switch: E3M_BREAK from the environment (L12a), or the file lab-break on the node (C14, set by a job)
+load_break() {
+  local f; f="$(hpath "$E3M")/lab-break"
+  if [ -z "${E3M_BREAK:-}" ] && [ -f "$f" ]; then
+    read -r E3M_BREAK t < "$f" || true
+    E3M_TRIAL_TIMEOUT="${t:-900}"
+    export E3M_BREAK E3M_TRIAL_TIMEOUT
+    info "LAB break switch on this node: E3M_BREAK=$E3M_BREAK trial timeout $E3M_TRIAL_TIMEOUT s"
+  fi
+}
 
 # ==== C16: OS name, snapshots, ESP boot entries ===========================================================================
 # Facts of the Elemental 3 boot loader the tool writes (work/C16/elemental, agent/REBASE-41-e3p @ 45a8228; the upgrade
@@ -1194,6 +1223,15 @@ install_upgrade_watchdog() {
   ln -sf ../e3m-upgrade-watchdog.service "$S/sysinit.target.wants/e3m-upgrade-watchdog.service"
 }
 
+emit_upgrade_break_hook() {   # runs chrooted in the new snapshot (elemental3ctl upgrade --config; upgrade.go configHook)
+cat <<'EOF'
+#!/bin/bash
+# e3p C16 LAB ONLY (lab-break norke2): this snapshot must fail its trial boot
+systemctl disable rke2-server.service rke2-agent.service rancher-system-agent.service || true
+echo "E3M_BREAK=norke2: RKE2 and the agent disabled in this snapshot"
+EOF
+}
+
 replace_entry() {  # <from-file> <to-file>: a whole-file replace on the ESP (vfat: rename over the old file)
   cp "$1" "$2.e3m-new" && mv -f "$2.e3m-new" "$2"
 }
@@ -1210,7 +1248,12 @@ step_upgrade() {
   prev_gc; prev_stage "$P"   # C27: snapshot P's kernel and initrd copied before the tool can rewrite them
   install_upgrade_watchdog
   info "elemental3ctl upgrade: snapshot $P ('$(host_os_name)') -> '$(tree_os_name "$tree")'"
-  if ! "$E3M/elemental3ctl" --debug upgrade --os-image "dir://$tree" > "$log" 2>&1; then
+  local cfg=()
+  if [ "${E3M_BREAK:-}" = norke2 ]; then   # LAB ONLY (lab-break norke2): the new snapshot never starts RKE2, its trial fails
+    emit_upgrade_break_hook > "$E3M/upgrade-break.sh"; chmod 755 "$E3M/upgrade-break.sh"; cfg=(--config "$E3M/upgrade-break.sh")
+    info "LAB break switch norke2: the new snapshot gets no RKE2 and no agent; its trial must fail and fall back to snapshot $P"
+  fi
+  if ! "$E3M/elemental3ctl" --debug upgrade --os-image "dir://$tree" "${cfg[@]}" > "$log" 2>&1; then
     tail -30 "$log" >&2
     N=$(esp_newest_snapshot)
     if [ -n "$N" ] && [ "$N" != "$P" ] && [ -d "$(tp "/.snapshots/$N/snapshot")" ]; then
@@ -1226,6 +1269,7 @@ step_upgrade() {
   else
     grep -q 'Upgrade completed' "$log" || die "elemental3ctl upgrade did not report 'Upgrade completed' (log $log)"
     N=$(esp_newest_snapshot)
+    if [ "${E3M_BREAK:-}" = initrd ]; then lab_break_shared_initrd "$N"; fi   # C27 LAB ONLY: as if the tool wrote a broken initrd
   fi
   [[ "$N" =~ ^[0-9]+$ ]] && [ "$N" != "$P" ] || die "no new snapshot entry in the ESP after the upgrade (entries '$(esp_entries)')"
   state_set upg_from "$P"; state_set upg_id "$N"; state_set upg_target "$(tree_os_name "$tree")"; state_set upg_phase upgraded
@@ -1386,6 +1430,24 @@ prev_stage() {  # C27 <P>: before the tool runs: copy what entry P loads, unless
     info "E3M-UPGRADE-PREV-STAGED: snapshot $P's kernel and initrd ($need MiB) copied to $c before the tool runs (ESP had $free MiB free)"
   fi
   state_set upg_prev "$c"; state_set upg_prev_src "$L $I"
+}
+# C27 LAB ONLY (lab-break initrd): the shared initrd the new snapshot's entry loads becomes 4096 zero bytes, right after
+# elemental3ctl wrote it and before upgrade-arm compares it with the copy: as if the tool had installed a broken initrd
+# of the same kernel version. The kernel then finds no /init and cannot mount root=LABEL=... by itself: a panic, and
+# panic=10 (on every entry since the conversion) reboots. Saved first on SYSTEM; "lab-break off" puts it back.
+lab_break_shared_initrd() {
+  local N="$1" d I; d=$(esp_dir); I=$(entry_key "$d/loader/entries/$N" initrd)
+  [ -n "$I" ] && [ -f "$d$I" ] || { info "LAB break switch initrd: entry $N names no initrd on the ESP; nothing broken"; return 0; }
+  cp "$d$I" "$E3M/lab-initrd.orig"; echo "$I" > "$E3M/lab-initrd.path"
+  head -c 4096 /dev/zero > "$d$I.e3m-new" && mv -f "$d$I.e3m-new" "$d$I"; sync
+  info "LAB break switch initrd: $I (loaded by the new snapshot $N's entry) is now 4096 zero bytes (saved $E3M/lab-initrd.orig)"
+}
+lab_break_initrd_restore() {  # C27 LAB ONLY: put the saved initrd back if the file is still the 4096 zero bytes
+  local d I; d=$(esp_dir); I=$(cat "$E3M/lab-initrd.path" 2>/dev/null) || return 0
+  if [ -f "$E3M/lab-initrd.orig" ] && cmp -s <(head -c 4096 /dev/zero) "$d$I"; then
+    cp "$E3M/lab-initrd.orig" "$d$I.e3m-new" && mv -f "$d$I.e3m-new" "$d$I" && sync && info "LAB: $I restored from $E3M/lab-initrd.orig"
+  fi
+  rm -f "$E3M/lab-initrd.path" "$E3M/lab-initrd.orig"
 }
 prev_point() {  # C27 <entry-file> <copy-dir> <linux> <initrd>: the entry loads the copy's files (whole-file replace)
   local f="$1" c="$2"
@@ -1591,6 +1653,7 @@ job_upgrade() {
   refused)   # C27: with the stored reason (precheck FAIL lines, the ESP space, a refused arm)
     job_refused_line; return $E3M_RC_FATAL ;;
   *)
+    load_break
     step_stage
     step_stage_os
     # C27: the precheck's FAIL lines are stored and become the cause line (the ESP space refusal among them)
@@ -1943,6 +2006,7 @@ fetch_extension() {
 }
 
 step_run() {
+  load_break
   step_stage
   fetch_extension
   hstep precheck
@@ -1994,7 +2058,7 @@ step_job() {
     ""|cleared|undone) ;;
     *) info "E3M-FATAL: unknown state '$phase'"; return $E3M_RC_FATAL ;;
     esac
-    step_stage
+    load_break; step_stage
     if ! hstep precheck; then state_set phase refused; info "E3M-FATAL: precheck refused this node"; return $E3M_RC_FATAL; fi
     fetch_extension
     hstep repartition
@@ -2024,6 +2088,7 @@ check_args() {
     repartition) [ $# = 0 ] || { [ $# = 1 ] && [ "$1" = --dry-run ]; } || bad=1 ;;
     handover|confirm) [ $# = 0 ] || { [ $# = 1 ] && { [ "$1" = grub ] || [ "$1" = efi ]; }; } || bad=1 ;;
     undo) [ $# -le 2 ] || bad=1; for a in "$@"; do case "$a" in grub|efi|--reboot) ;; *) bad=1 ;; esac; done ;;
+    lab-break) case "$#:${1:-}" in 1:off|1:norke2|1:initrd) ;; 2:norke2) [[ "$2" =~ ^[0-9]+$ ]] || bad=1 ;; *) bad=1 ;; esac ;;   # C27: initrd
   esac
   [ $bad = 0 ] || { echo "e3m-convert: bad arguments for '$step': $*" >&2; usage >&2; exit 2; }
 }
@@ -2046,7 +2111,7 @@ main() {
     # C16: the new host steps from carry-time on
     # C19: label-rke2 (the line below)
     label-rke2|\
-    precheck|facts|repartition|prepare|handover|confirm|undo|status|clear|carry-units|\
+    precheck|facts|repartition|prepare|handover|confirm|undo|status|clear|lab-break|carry-units|\
     carry-time|upgrade-precheck|upgrade|upgrade-arm|upgrade-confirm|upgrade-rollback|clear-upgrade|\
     commit-prepare|commit-check|commit|commit-revert|record-boot|reboot)
       check_args "$step" "$@"
@@ -2058,7 +2123,7 @@ main() {
       case "$step" in
         precheck) step_precheck "$@" ;; facts) step_facts ;; repartition) step_repartition "$@" ;;
         prepare) step_prepare ;; handover) step_handover "$@" ;; confirm) step_confirm "$@" ;;
-        undo) step_undo "$@" ;; status) step_status ;; clear) step_clear ;;
+        undo) step_undo "$@" ;; status) step_status ;; clear) step_clear ;; lab-break) step_lab_break "$@" ;;
         carry-units) step_carry_units ;;
         label-rke2) step_label_rke2 ;;   # C19
         carry-time) step_carry_time ;; upgrade-precheck) step_upgrade_precheck "$@" ;; upgrade) step_upgrade ;;      # C16
