@@ -2,9 +2,22 @@
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 
+# A node job that must not be retried ends with the exit code the controller passes in
+# HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE; the Job's podFailurePolicy then fails the Job at once instead of after
+# its back-off. upgrade_node.sh asks for it with stop_node_upgrade, which also creates this marker file, so that a
+# command that happens to return the same code under "set -e" is still handled as an ordinary failure.
+export UPGRADE_NODE_NO_RETRY_FILE="/tmp/upgrade-node-no-retry"
+
 retries=0
 
 until $SCRIPT_DIR/upgrade_node.sh $@; do
+  rc=$?
+  if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ] && [ "$rc" = "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ] &&
+     [ -e "$UPGRADE_NODE_NO_RETRY_FILE" ]; then
+    echo "[Error] \"upgrade_node.sh $*\" stopped the upgrade of this node; it must not be retried (exit $rc)"
+    exit "$rc"
+  fi
+
   # Do not fail pre-drain/post-drain jobs
   case $1 in
   "pre-drain"|"post-drain")

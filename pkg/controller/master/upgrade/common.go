@@ -3,6 +3,7 @@ package upgrade
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +37,21 @@ const (
 	defaultTTLSecondsAfterFinished = 604800
 	// Give up to an hour for slower hardware to preload images.
 	defaultPrepareDeadlineSeconds = 3600
-	skipManifestScript            = `
+
+	// nodeJobContainerName is the name of the container of a node upgrade job (pre-drain, post-drain,
+	// single-node-upgrade) that runs do_upgrade_node.sh.
+	nodeJobContainerName = "apply"
+	// nodeJobNoRetryExitCode is the exit code with which a node upgrade job says "this failure must not be retried":
+	// the job stopped on purpose and the node runs the OS it ran before the job (for example, the new OS failed to
+	// boot and the node came back on the previous one). The Job's podFailurePolicy fails the Job at the first such
+	// pod instead of after the back-off limit (7 pods over about 12 minutes).
+	// This constant is the only definition: the controller passes it to the container in nodeJobNoRetryExitCodeEnv
+	// and the scripts in package/upgrade read it from there. It is not 1 (any failure), 2 (shell builtin misuse),
+	// 126 to 255 (shell and signal codes), 64 to 78 (sysexits.h) or 100 to 107 (zypper).
+	nodeJobNoRetryExitCode = 42
+	// nodeJobNoRetryExitCodeEnv is the environment variable that carries nodeJobNoRetryExitCode into the container.
+	nodeJobNoRetryExitCodeEnv = "HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE"
+	skipManifestScript        = `
 #!/usr/bin/env sh
 set -e
 
@@ -658,6 +673,20 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 		},
 		Spec: batchv1.JobSpec{
 			TTLSecondsAfterFinished: ptr.To(int32(defaultTTLSecondsAfterFinished)),
+			// Fail the Job at once when the container exits with nodeJobNoRetryExitCode; any other failure keeps
+			// the default back-off. Requires restartPolicy Never (set below).
+			PodFailurePolicy: &batchv1.PodFailurePolicy{
+				Rules: []batchv1.PodFailurePolicyRule{
+					{
+						Action: batchv1.PodFailurePolicyActionFailJob,
+						OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+							ContainerName: ptr.To(nodeJobContainerName),
+							Operator:      batchv1.PodFailurePolicyOnExitCodesOpIn,
+							Values:        []int32{nodeJobNoRetryExitCode},
+						},
+					},
+				},
+			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
@@ -674,7 +703,7 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 					RestartPolicy: corev1.RestartPolicyNever,
 					Containers: []corev1.Container{
 						{
-							Name:    "apply",
+							Name:    nodeJobContainerName,
 							Image:   upgrade.GetUpgradeImage(util.HarvesterUpgradeImageRepository, imageVersion),
 							Command: []string{"do_upgrade_node.sh"},
 							Args:    []string{jobType},
@@ -686,6 +715,10 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 								{
 									Name:  "HARVESTER_UPGRADE_NODE_NAME",
 									Value: nodeName,
+								},
+								{
+									Name:  nodeJobNoRetryExitCodeEnv,
+									Value: strconv.Itoa(nodeJobNoRetryExitCode),
 								},
 								{
 									Name: "HARVESTER_UPGRADE_POD_NAME",
