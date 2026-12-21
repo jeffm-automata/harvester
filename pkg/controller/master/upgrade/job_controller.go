@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"unicode/utf8"
 
 	jobv1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/batch/v1"
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
@@ -13,6 +14,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	clusterv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 
 	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
@@ -53,6 +55,10 @@ const (
 	upgradeJobTypePostDrain         = "post-drain"
 	upgradeJobTypeRestoreVM         = "restore-vm"
 	upgradeJobTypeSingleNodeUpgrade = "single-node-upgrade"
+
+	// maxNodeJobMessageLength bounds the termination message of a failed node job pod that is copied into the
+	// Upgrade's node status (the kubelet itself keeps up to 4096 bytes per container).
+	maxNodeJobMessageLength = 1024
 )
 
 // jobHandler syncs upgrade CRD status on upgrade job changes
@@ -70,6 +76,7 @@ type jobHandler struct {
 	jobCache       jobv1.JobCache
 	configMapCache ctlcorev1.ConfigMapCache
 	settingCache   ctlharvesterv1.SettingCache
+	podCache       ctlcorev1.PodCache
 }
 
 func (h *jobHandler) OnChanged(_ string, job *batchv1.Job) (*batchv1.Job, error) {
@@ -136,7 +143,13 @@ func (h *jobHandler) syncNodeJob(job *batchv1.Job) (*batchv1.Job, error) {
 	postDrained := false
 	for _, condition := range job.Status.Conditions {
 		if condition.Type == batchv1.JobFailed && condition.Status == "True" {
-			setNodeUpgradeStatus(toUpdate, nodeName, StateFailed, condition.Reason, condition.Message)
+			reason, message := h.nodeJobFailureStatus(job, condition)
+			if current, ok := upgrade.Status.NodeStatuses[nodeName]; ok && message == condition.Message &&
+				current.State == StateFailed && current.Reason == reason && current.Message != "" {
+				// The pod that gave the cause is gone (for example deleted by hand); keep the cause already shown.
+				message = current.Message
+			}
+			setNodeUpgradeStatus(toUpdate, nodeName, StateFailed, reason, message)
 		} else if condition.Type == batchv1.JobComplete && condition.Status == "True" {
 			nodeState := upgrade.Status.NodeStatuses[nodeName].State
 			if jobType == upgradeJobTypePreDrain && nodeState == nodeStatePreDraining {
@@ -220,6 +233,74 @@ func (h *jobHandler) syncNodeJob(job *batchv1.Job) (*batchv1.Job, error) {
 	}
 
 	return job, nil
+}
+
+// nodeJobFailureStatus returns the reason and message for the node status of a failed node upgrade job. The reason is
+// the Job's own condition reason. The message is the termination message of the newest failed pod's upgrade container
+// (what the job wrote to /dev/termination-log), bounded in length; without one it is the Job condition's message, as
+// before.
+func (h *jobHandler) nodeJobFailureStatus(job *batchv1.Job, condition batchv1.JobCondition) (string, string) {
+	reason, message := condition.Reason, condition.Message
+	terminated := h.newestFailedNodeJobContainer(job)
+	if terminated == nil {
+		return reason, message
+	}
+	if m := boundNodeJobMessage(terminated.Message); m != "" {
+		message = m
+	}
+	return reason, message
+}
+
+// newestFailedNodeJobContainer returns the terminated state of the upgrade container of the job's newest failed pod,
+// or nil. Errors are logged, never returned: the node status then keeps the Job condition's text.
+func (h *jobHandler) newestFailedNodeJobContainer(job *batchv1.Job) *v1.ContainerStateTerminated {
+	if h.podCache == nil {
+		return nil
+	}
+	pods, err := h.podCache.List(job.Namespace, labels.SelectorFromSet(labels.Set{batchv1.JobNameLabel: job.Name}))
+	if err != nil {
+		logrus.WithError(err).Warnf("Failed to list the pods of job %s/%s", job.Namespace, job.Name)
+		return nil
+	}
+
+	var newest *v1.ContainerStateTerminated
+	var newestPod *v1.Pod
+	for _, pod := range pods {
+		if pod == nil || pod.Status.Phase != v1.PodFailed {
+			continue
+		}
+		// a pod of an older job with the same name is not this job's
+		if owner := metav1.GetControllerOf(pod); owner != nil && job.UID != "" && owner.UID != job.UID {
+			continue
+		}
+		for i := range pod.Status.ContainerStatuses {
+			status := &pod.Status.ContainerStatuses[i]
+			if status.Name != nodeJobContainerName || status.State.Terminated == nil {
+				continue
+			}
+			terminated := status.State.Terminated
+			if newest == nil || terminated.FinishedAt.After(newest.FinishedAt.Time) ||
+				(terminated.FinishedAt.Equal(&newest.FinishedAt) && pod.CreationTimestamp.After(newestPod.CreationTimestamp.Time)) {
+				newest, newestPod = terminated, pod
+			}
+		}
+	}
+	return newest
+}
+
+// boundNodeJobMessage trims a termination message and cuts it to maxNodeJobMessageLength bytes without splitting a
+// UTF-8 character.
+func boundNodeJobMessage(message string) string {
+	const suffix = " ..."
+	message = strings.TrimSpace(message)
+	if len(message) <= maxNodeJobMessageLength {
+		return message
+	}
+	cut := message[:maxNodeJobMessageLength-len(suffix)]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + suffix
 }
 
 func (h *jobHandler) syncPlanJob(job *batchv1.Job, planName string, nodeName string) (*batchv1.Job, error) {

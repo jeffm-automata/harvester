@@ -114,6 +114,7 @@ func Register(ctx context.Context, management *config.Management, options config
 	pvcs := management.CoreFactory.Core().V1().PersistentVolumeClaim()
 	lhSettings := management.LonghornFactory.Longhorn().V1beta2().Setting()
 	configMaps := management.CoreFactory.Core().V1().ConfigMap()
+	pods := management.CoreFactory.Core().V1().Pod()
 	addons := management.HarvesterFactory.Harvesterhci().V1beta1().Addon()
 	storageClasses := management.StorageFactory.Storage().V1().StorageClass()
 
@@ -190,6 +191,7 @@ func Register(ctx context.Context, management *config.Management, options config
 		jobCache:       jobs.Cache(),
 		configMapCache: configMaps.Cache(),
 		settingCache:   settings.Cache(),
+		podCache:       pods.Cache(),
 	}
 	jobs.OnChange(ctx, jobControllerName, jobHandler.OnChanged)
 

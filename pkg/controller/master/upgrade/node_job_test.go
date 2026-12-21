@@ -2,13 +2,22 @@ package upgrade
 
 import (
 	"strconv"
+	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	clusterv1 "sigs.k8s.io/cluster-api/api/v1beta1"
 
+	harvesterv1 "github.com/harvester/harvester/pkg/apis/harvesterhci.io/v1beta1"
 	"github.com/harvester/harvester/pkg/controller/master/upgrade/repoinfo"
+	"github.com/harvester/harvester/pkg/generated/clientset/versioned/fake"
+	"github.com/harvester/harvester/pkg/util/fakeclients"
 )
 
 func TestApplyNodeJob_PodFailurePolicy(t *testing.T) {
@@ -49,4 +58,163 @@ func TestNodeJobNoRetryExitCode(t *testing.T) {
 	assert.NotEqual(t, 1, nodeJobNoRetryExitCode)
 	assert.NotEqual(t, 2, nodeJobNoRetryExitCode)
 	assert.Less(t, nodeJobNoRetryExitCode, 126)
+}
+
+const (
+	testMachineName    = "test-machine"
+	testPostDrainJob   = "test-upgrade-post-drain-test-node"
+	testPlanSecretName = "test-machine-plan"
+)
+
+func newTestPostDrainJob(reason, message string) *batchv1.Job {
+	return newJobBuilder(testPostDrainJob).
+		WithLabel(harvesterUpgradeLabel, testUpgradeName).
+		WithLabel(harvesterUpgradeComponentLabel, nodeComponent).
+		WithLabel(harvesterNodeLabel, testNodeName).
+		WithLabel(upgradeJobTypeLabel, upgradeJobTypePostDrain).
+		Failed(reason, message).Build()
+}
+
+func newTestNodeJobPod(name string, finished time.Time, exitCode int32, message string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              name,
+			Namespace:         upgradeNamespace,
+			CreationTimestamp: metav1.NewTime(finished.Add(-time.Minute)),
+			Labels:            map[string]string{batchv1.JobNameLabel: testPostDrainJob},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodFailed,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: nodeJobContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode:   exitCode,
+					Message:    message,
+					FinishedAt: metav1.NewTime(finished),
+				}},
+			}},
+		},
+	}
+}
+
+func TestJobHandler_syncNodeJobFailed(t *testing.T) {
+	const (
+		jobReason  = "BackoffLimitExceeded"
+		jobMessage = "Job has reached the specified backoff limit"
+	)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	long := strings.Repeat("x", maxNodeJobMessageLength) + "ü" + strings.Repeat("y", 100)
+
+	var testCases = []struct {
+		name            string
+		pods            []*corev1.Pod
+		currentMessage  string
+		expectedReason  string
+		expectedMessage string
+	}{
+		{
+			name:            "no pod left: the Job condition's text, as before",
+			expectedReason:  jobReason,
+			expectedMessage: jobMessage,
+		},
+		{
+			name:            "ordinary failure without termination message: unchanged",
+			pods:            []*corev1.Pod{newTestNodeJobPod("p1", t0, 1, "")},
+			expectedReason:  jobReason,
+			expectedMessage: jobMessage,
+		},
+		{
+			name:            "ordinary failure with termination message: message copied, reason kept",
+			pods:            []*corev1.Pod{newTestNodeJobPod("p1", t0, 1, "  cannot reach the upgrade repository\n")},
+			expectedReason:  jobReason,
+			expectedMessage: "cannot reach the upgrade repository",
+		},
+		{
+			name: "the newest failed pod gives the message",
+			pods: []*corev1.Pod{
+				newTestNodeJobPod("p2", t0.Add(2*time.Minute), 1, "second"),
+				newTestNodeJobPod("p1", t0, 1, "first"),
+				newTestNodeJobPod("p3", t0.Add(time.Minute), 1, "third"),
+			},
+			expectedReason:  jobReason,
+			expectedMessage: "second",
+		},
+		{
+			name:            "long message truncated",
+			pods:            []*corev1.Pod{newTestNodeJobPod("p1", t0, 1, long)},
+			expectedReason:  jobReason,
+			expectedMessage: strings.Repeat("x", maxNodeJobMessageLength-4) + " ...",
+		},
+		{
+			name:            "pod gone after the cause was shown: cause kept",
+			currentMessage:  "cannot reach the upgrade repository",
+			expectedReason:  jobReason,
+			expectedMessage: "cannot reach the upgrade repository",
+		},
+	}
+
+	for _, tc := range testCases {
+		node := newNodeBuilder(testNodeName).Build()
+		node.Annotations = map[string]string{clusterv1.MachineAnnotation: testMachineName}
+		upgrade := newTestUpgradeBuilder().
+			WithLabel(upgradeStateLabel, StateUpgradingNodes).
+			NodeUpgradeStatus(testNodeName, nodeStatePostDraining, "", "").Build()
+		if tc.currentMessage != "" {
+			// an earlier reconcile already showed the cause
+			setNodeUpgradeStatus(upgrade, testNodeName, StateFailed, tc.expectedReason, tc.currentMessage)
+		}
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testPlanSecretName,
+				Namespace: rancherPlanSecretNamespace,
+				Labels:    map[string]string{rancherPlanSecretMachineLabel: testMachineName},
+			},
+			Type: rancherPlanSecretType,
+		}
+		objects := []runtime.Object{node, upgrade, secret}
+		for _, pod := range tc.pods {
+			objects = append(objects, pod)
+		}
+		clientset := fake.NewSimpleClientset(objects...)
+		handler := &jobHandler{
+			namespace:     harvesterSystemNamespace,
+			upgradeClient: fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+			upgradeCache:  fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+			secretClient:  fakeclients.SecretClient(clientset.CoreV1().Secrets),
+			nodeClient:    fakeclients.NodeClient(clientset.CoreV1().Nodes),
+			nodeCache:     fakeclients.NodeCache(clientset.CoreV1().Nodes),
+			podCache:      fakeclients.PodCache(clientset.CoreV1().Pods),
+		}
+
+		job := newTestPostDrainJob(jobReason, jobMessage)
+		_, err := handler.OnChanged(job.Name, job)
+		assert.Nil(t, err, tc.name)
+
+		actual, err := handler.upgradeCache.Get(harvesterSystemNamespace, testUpgradeName)
+		if !assert.Nil(t, err, tc.name) {
+			continue
+		}
+		status := actual.Status.NodeStatuses[testNodeName]
+		assert.Equal(t, StateFailed, status.State, tc.name)
+		assert.Equal(t, tc.expectedReason, status.Reason, tc.name)
+		assert.Equal(t, tc.expectedMessage, status.Message, tc.name)
+		// the Upgrade's NodesUpgraded condition carries the same reason and message
+		assert.True(t, harvesterv1.NodesUpgraded.IsFalse(actual), tc.name)
+		assert.Equal(t, tc.expectedReason, harvesterv1.NodesUpgraded.GetReason(actual), tc.name)
+		assert.Equal(t, tc.expectedMessage, harvesterv1.NodesUpgraded.GetMessage(actual), tc.name)
+		assert.Equal(t, StateFailed, actual.Labels[upgradeStateLabel], tc.name)
+	}
+}
+
+func TestBoundNodeJobMessage(t *testing.T) {
+	assert.Equal(t, "", boundNodeJobMessage(" \n"))
+	assert.Equal(t, "short", boundNodeJobMessage("short\n"))
+	exact := strings.Repeat("a", maxNodeJobMessageLength)
+	assert.Equal(t, exact, boundNodeJobMessage(exact))
+	// a multi-byte character across the cut is dropped whole
+	cut := strings.Repeat("a", maxNodeJobMessageLength-5) + "€" + strings.Repeat("b", 10)
+	bounded := boundNodeJobMessage(cut)
+	assert.True(t, utf8.ValidString(bounded))
+	assert.LessOrEqual(t, len(bounded), maxNodeJobMessageLength)
+	assert.Equal(t, strings.Repeat("a", maxNodeJobMessageLength-5)+" ...", bounded)
 }
