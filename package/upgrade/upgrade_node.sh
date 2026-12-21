@@ -666,9 +666,39 @@ set_nic_names_by_mac_address() {
 # decides per host: a node on Elemental 1 is converted in place; a node that already runs Elemental 3 is upgraded
 # with elemental3ctl to the OS tree this image carries when the release's "os" differs from the node's PRETTY_NAME
 # (E3M_TARGET_OS). Both end in a trial boot of the new system with the previous one kept as the fallback, and use the
-# same exit codes: 0 done, 10 reboot now, 3 stop without retry, anything else a failure before any change (retried).
+# same exit codes. Two job flows (elemental3.jobFlow):
+#   two-pass (default): the job reboots the host while its container still runs; the Job replaces the failed pod when
+#     the node is Ready again, post-drain runs again, and "e3m-convert job" confirms the new system (exit 0) or finds
+#     the node back on the previous system (exit 3: no retry, the Job fails, the node is marked Failed, the upgrade
+#     stops).
+#   single: Harvester's own flow (exit 0, upgrade-reboot.service); the new system confirms itself after its trial
+#     boot; a node that comes back on the previous system stays "Waiting Reboot" (the controller cannot tell).
 # Harvester's done criterion is unchanged: the node's osImage must equal the release's "os".
 E3M_CONVERT="${E3M_CONVERT:-/usr/local/bin/e3m-convert}"
+E3M_SKIP_RETRY_FILE="${E3M_SKIP_RETRY_FILE:-/tmp/skip-retry-with-fail}"
+
+e3m_reboot_host_and_wait()
+{
+  # reboot from a transient systemd timer on the host (30 s), so that this container is not the reboot's parent
+  chroot $HOST_DIR systemd-run --unit "e3m-reboot-$(date +%s)" --on-active=30 --timer-property=AccuracySec=1s systemctl reboot
+  echo "e3m: the host reboots in 30 s; this pod ends with it and the Job starts a new one"
+  sleep 900
+  echo "e3m: the host did not reboot within 900 s"
+  exit 1
+}
+
+# Before every exit 3, one cause line into the container's termination message (/dev/termination-log, Kubernetes
+# default terminationMessagePolicy File), so that `kubectl describe pod` and the pod status show why the node job
+# stopped. The line is e3m-convert's last cause line, the node and the next step.
+E3M_JOB_OUT="${E3M_JOB_OUT:-/tmp/e3m-job.out}"
+e3m_termination_line()
+{
+  local cause
+  cause=$(grep -E 'E3M-(UPGRADE-ROLLED-BACK|ROLLED-BACK|FATAL)' "$E3M_JOB_OUT" 2>/dev/null | tail -1 | sed -E 's/^\[[0-9:]+\] //' | cut -c1-600)
+  [ -n "$cause" ] || cause="e3m-convert job exited 3 without an E3M cause line"
+  printf '%s | node %s | the upgrade of this node stopped and is not retried; check the node, run e3m-convert clear-upgrade on it, then start a new Upgrade\n' \
+    "$cause" "${HARVESTER_UPGRADE_NODE_NAME:-$(hostname)}" > /dev/termination-log || echo "e3m: could not write /dev/termination-log"
+}
 
 e3m_upgrade_os()
 {
@@ -680,10 +710,19 @@ e3m_upgrade_os()
     E3M_TRIAL_TIMEOUT="$REPO_E3_TRIAL_TIMEOUT" E3M_AUTO_CONFIRM="$auto" \
     E3M_TARGET_OS="$REPO_OS_PRETTY_NAME" \
     E3M_TOOLROOT="${E3M_TOOLROOT:-/usr/local/share/e3m/toolroot}" \
-    "$E3M_CONVERT" job || rc=$?
+    "$E3M_CONVERT" job 2>&1 | tee "$E3M_JOB_OUT"
+  rc=${PIPESTATUS[0]}   # e3m-convert's exit code (tee keeps the output streamed to the pod log)
   case "$rc" in
     0)
       echo "e3m: this node runs Elemental 3, its trial boot passed and it is confirmed" ;;
+    10)
+      if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi ;;
+    3)
+      # do_upgrade_node.sh honours this file and does not retry; the Job then fails when its backoff limit is reached
+      echo "e3m: FATAL: the precheck refused this node, or it came back on the old OS; the upgrade must stop"
+      touch "$E3M_SKIP_RETRY_FILE"
+      e3m_termination_line
+      exit 3 ;;
     *)
       echo "e3m: e3m-convert job failed with $rc before the hand-over; the old OS is unchanged; retried"
       exit "$rc" ;;
