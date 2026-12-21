@@ -825,6 +825,47 @@ e3_wait_verdict()
   stop_node_upgrade "$(e3_tool_stop "the trial boot of snapshot $(e3_status_field "$st" trialSnapshot) got no verdict within $max s and the node is not Ready; the default boot entry still starts snapshot $(e3_status_field "$st" fallbackSnapshot)")"
 }
 
+# LAB ONLY: fault injection for nested tests of the trial boot; not for production, drop this block with its commit.
+# A node gets one fault in its next OS upgrade from a file $E3M_STAGING/lab-break on the host holding one word:
+#   norke2  the new snapshot has rke2-server, rke2-agent and rancher-system-agent disabled: the health check never holds
+#   initrd  the staged OS tree's initrd is 4096 zero bytes while the tool runs: the new snapshot's initrd is broken
+#   noroot  the trial entry names a root device that does not exist: the bounded early boot (rd.timeout) ends it
+# The file is removed when the upgrade reads it.
+E3_LAB_BREAK="" E3_LAB_ARGS=()
+lab_break_restore()
+{
+  local p; p=$(cat "$HOST_DIR$E3M_STAGING/lab-initrd.path" 2>/dev/null) || return 0
+  mv -f "$HOST_DIR$E3M_STAGING/lab-initrd.orig" "$HOST_DIR$p" && rm -f "$HOST_DIR$E3M_STAGING/lab-initrd.path"
+  echo "LAB ONLY: $p restored in the staged OS tree"
+}
+lab_break_before()
+{
+  local f="$HOST_DIR$E3M_STAGING/lab-break" p
+  [ -f "$f" ] || return 0
+  E3_LAB_BREAK=$(cat "$f"); rm -f "$f"
+  echo "LAB ONLY: fault for this upgrade: $E3_LAB_BREAK"
+  case "$E3_LAB_BREAK" in
+    norke2)
+      printf '#!/bin/bash\nsystemctl disable rke2-server.service rke2-agent.service rancher-system-agent.service || true\n' \
+        > "$HOST_DIR$E3M_STAGING/lab-norke2.sh"
+      chmod 755 "$HOST_DIR$E3M_STAGING/lab-norke2.sh"
+      E3_LAB_ARGS=(--config "$E3M_STAGING/lab-norke2.sh") ;;
+    initrd)
+      for p in "$HOST_DIR$E3M_STAGING"/os-tree/usr/lib/modules/*/initrd; do break; done; p="${p#"$HOST_DIR"}"
+      cp -a "$HOST_DIR$p" "$HOST_DIR$E3M_STAGING/lab-initrd.orig"; echo "$p" > "$HOST_DIR$E3M_STAGING/lab-initrd.path"
+      head -c 4096 /dev/zero > "$HOST_DIR$p" ;;
+  esac
+}
+lab_break_after()
+{
+  local c
+  [ "$E3_LAB_BREAK" = noroot ] || return 0
+  c=$(e3_host grub2-editenv /boot/loader/entries/trial list | sed -n 's/^cmdline=//p')
+  c=$(printf '%s' "$c" | sed 's/root=LABEL=SYSTEM/root=LABEL=E3P-LAB-NOROOT/')
+  e3_host sh -c 'cp /boot/loader/entries/trial /boot/loader/entries/trial.lab && grub2-editenv /boot/loader/entries/trial.lab set "cmdline=$1" && mv -f /boot/loader/entries/trial.lab /boot/loader/entries/trial' - "$c"
+  echo "LAB ONLY: the trial entry now boots with: $c"
+}
+
 e3m_tool_upgrade_os()
 {
   local flow="${REPO_E3_JOB_FLOW:-two-pass}" st state booted trial fallback mark ours=0 log="$E3M_STAGING/upgrade.log" out
@@ -892,15 +933,18 @@ e3m_tool_upgrade_os()
   mkdir -p "$(dirname "$HOST_DIR$E3_NODE_READY")"
   install -m 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
   echo "$HARVESTER_UPGRADE_NAME" > "$HOST_DIR$E3_TRIAL_MARK"
+  lab_break_restore; lab_break_before   # LAB ONLY
   echo "e3m: elemental3ctl upgrade --trial: \"$CURRENT_OS_VERSION\" -> \"$REPO_OS_PRETTY_NAME\""
   if ! e3_host "$E3_TOOL" --debug upgrade --os-image "dir://$E3M_STAGING/os-tree" --trial \
       --trial-timeout "${REPO_E3_TRIAL_TIMEOUT:-1500}" --trial-root-wait "$E3_TRIAL_ROOT_WAIT" --trial-stable "$E3_TRIAL_STABLE" \
-      --trial-health-command "/bin/sh $E3_NODE_READY $HARVESTER_UPGRADE_NODE_NAME" > "$HOST_DIR$log" 2>&1; then
+      --trial-health-command "/bin/sh $E3_NODE_READY $HARVESTER_UPGRADE_NODE_NAME" "${E3_LAB_ARGS[@]}" > "$HOST_DIR$log" 2>&1; then
+    lab_break_restore   # LAB ONLY
     tail -30 "$HOST_DIR$log"
     echo "e3m: elemental3ctl upgrade failed (log $log on the node); the running snapshot is unchanged and the default; retried"
     exit 1
   fi
   tail -5 "$HOST_DIR$log"
+  lab_break_restore; lab_break_after   # LAB ONLY
   st=$(e3_host "$E3_TOOL" boot status)
   echo "e3m: boot status: $st"
   trial=$(e3_status_field "$st" trialSnapshot)
