@@ -660,11 +660,47 @@ set_nic_names_by_mac_address() {
   fi
 }
 
+# ---- Moving a node to Elemental 3 -----------------------------------------------------------------------------------
+# A release whose harvester-release.yaml carries an "elemental3" block (lib.sh: REPO_E3_*) moves each node to
+# Elemental 3 with e3m-convert (package/upgrade/elemental3-interim/) instead of "elemental upgrade". e3m-convert
+# decides per host: a node on Elemental 1 is converted in place; a node that already runs Elemental 3 is upgraded
+# with elemental3ctl to the OS tree this image carries when the release's "os" differs from the node's PRETTY_NAME
+# (E3M_TARGET_OS). Both end in a trial boot of the new system with the previous one kept as the fallback, and use the
+# same exit codes: 0 done, 10 reboot now, 3 stop without retry, anything else a failure before any change (retried).
+# Harvester's done criterion is unchanged: the node's osImage must equal the release's "os".
+E3M_CONVERT="${E3M_CONVERT:-/usr/local/bin/e3m-convert}"
+
+e3m_upgrade_os()
+{
+  local rc=0 flow="${REPO_E3_JOB_FLOW:-two-pass}" auto=0
+  [ "$flow" = single ] && auto=1
+  echo "e3m: the release targets Elemental 3 ($REPO_E3_OS_IMAGE, flow $flow); this host runs \"$CURRENT_OS_VERSION\""
+  HOST_DIR="$HOST_DIR" E3_IMAGE="$REPO_E3_OS_IMAGE" \
+    SYSEXT_URL="$UPGRADE_REPO_URL/$REPO_E3_EXTENSION" SYSEXT_SHA256="$REPO_E3_EXTENSION_SHA256" \
+    E3M_TRIAL_TIMEOUT="$REPO_E3_TRIAL_TIMEOUT" E3M_AUTO_CONFIRM="$auto" \
+    E3M_TARGET_OS="$REPO_OS_PRETTY_NAME" \
+    E3M_TOOLROOT="${E3M_TOOLROOT:-/usr/local/share/e3m/toolroot}" \
+    "$E3M_CONVERT" job || rc=$?
+  case "$rc" in
+    0)
+      echo "e3m: this node runs Elemental 3, its trial boot passed and it is confirmed" ;;
+    *)
+      echo "e3m: e3m-convert job failed with $rc before the hand-over; the old OS is unchanged; retried"
+      exit "$rc" ;;
+  esac
+}
+
 upgrade_os() {
   # The trap will be only effective from this point to the end of the execution
   trap clean_up_tmp_files EXIT
 
   CURRENT_OS_VERSION=$(source $HOST_DIR/etc/os-release && echo $PRETTY_NAME)
+
+  # a release that targets Elemental 3 converts or upgrades this node with e3m-convert instead of "elemental upgrade"
+  if [ -n "$REPO_E3_OS_IMAGE" ]; then
+    e3m_upgrade_os
+    return
+  fi
 
   if [ "$REPO_OS_PRETTY_NAME" = "$CURRENT_OS_VERSION" ]; then
     echo "Skip upgrading OS. The OS version is already \"$CURRENT_OS_VERSION\"."
