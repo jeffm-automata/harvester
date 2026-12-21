@@ -62,3 +62,5 @@ COPY upgrade-helper /usr/local/bin/
 COPY --from=e3os / /usr/local/share/e3m/toolroot/
 COPY elemental3ctl /usr/local/bin/elemental3ctl
 COPY elemental3-interim/e3m-convert /usr/local/bin/e3m-convert
+# The health check of the trial boot after an OS upgrade of a node that runs Elemental 3 (upgrade_node.sh)
+COPY elemental3/node-ready.sh /usr/local/share/elemental3/node-ready.sh
