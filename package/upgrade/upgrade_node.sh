@@ -682,19 +682,29 @@ set_nic_names_by_mac_address() {
 
 # ---- Moving a node to Elemental 3 -----------------------------------------------------------------------------------
 # A release whose harvester-release.yaml carries an "elemental3" block (lib.sh: REPO_E3_*) moves each node to
-# Elemental 3 with e3m-convert (package/upgrade/elemental3-interim/) instead of "elemental upgrade". e3m-convert
-# decides per host: a node on Elemental 1 is converted in place; a node that already runs Elemental 3 is upgraded
-# with elemental3ctl to the OS tree this image carries when the release's "os" differs from the node's PRETTY_NAME
-# (E3M_TARGET_OS). Both end in a trial boot of the new system with the previous one kept as the fallback, and use the
-# same exit codes. Two job flows (elemental3.jobFlow):
+# Elemental 3 instead of running "elemental upgrade":
+#   - a node on Elemental 1 is converted in place by e3m-convert (package/upgrade/elemental3-interim/), which ends in a
+#     trial boot of the new system with the old one kept as the fallback (e3m_convert_os);
+#   - a node that already runs Elemental 3 is upgraded by the Elemental 3 tool itself, "elemental3ctl upgrade --trial",
+#     to the OS tree this image carries when the release's "os" differs from the node's PRETTY_NAME
+#     (e3m_tool_upgrade_os). The tool boots the new snapshot once on trial, confirms it when the health check
+#     elemental3/node-ready.sh holds (this node Ready on that boot), and otherwise falls back to the previous snapshot
+#     by itself.
+# Both use the same exit codes and two job flows (elemental3.jobFlow):
 #   two-pass (default): the job reboots the host while its container still runs; the Job replaces the failed pod when
-#     the node is Ready again, post-drain runs again, and "e3m-convert job" confirms the new system (exit 0) or finds
-#     the node back on the previous system (exit 3: no retry, the Job fails, the node is marked Failed, the upgrade
-#     stops).
+#     the node is Ready again, post-drain runs again, and finds the new system confirmed (exit 0) or the node back on
+#     the previous system (stop_node_upgrade: no retry, the Job fails, the node is marked Failed, the upgrade stops).
 #   single: Harvester's own flow (exit 0, upgrade-reboot.service); the new system confirms itself after its trial
 #     boot; a node that comes back on the previous system stays "Waiting Reboot" (the controller cannot tell).
 # Harvester's done criterion is unchanged: the node's osImage must equal the release's "os".
 E3M_CONVERT="${E3M_CONVERT:-/usr/local/bin/e3m-convert}"
+E3M_STAGING=/usr/local/e3-migration                    # e3m-convert's directory on the host (kept across reboots)
+E3_TOOL="$E3M_STAGING/elemental3ctl"                   # this image's elemental3ctl, staged on the host by e3m-convert
+E3_TRIAL_MARK="$E3M_STAGING/tool-trial"                 # "<Upgrade> <snapshot on trial>": the trial this Upgrade armed
+E3_NODE_READY_SRC="${E3_NODE_READY_SRC:-/usr/local/share/elemental3/node-ready.sh}"
+E3_NODE_READY=/var/lib/harvester-upgrade/elemental3-node-ready.sh  # on /var: every snapshot sees it at boot
+E3_TRIAL_STABLE="${E3_TRIAL_STABLE:-30}"               # seconds the node must stay Ready on its trial boot
+E3_TRIAL_ROOT_WAIT="${E3_TRIAL_ROOT_WAIT:-300}"        # the trial boot's bound on waiting for the root device
 
 e3m_reboot_host_and_wait()
 {
@@ -720,6 +730,19 @@ e3m_stop_message()
 
 e3m_upgrade_os()
 {
+  # A node that runs Elemental 3 and whose conversion is confirmed (or that never was converted) is upgraded by the
+  # tool. A node on Elemental 1, or one whose conversion is still on trial, is handled by e3m-convert.
+  local phase
+  phase=$(sed -n 's/^phase=//p' "$HOST_DIR$E3M_STAGING/state" 2>/dev/null | tail -1)
+  if [ "$(e3_host_kind)" = elemental3 ] && { [ -z "$phase" ] || [ "$phase" = confirmed ]; }; then
+    e3m_tool_upgrade_os
+  else
+    e3m_convert_os
+  fi
+}
+
+e3m_convert_os()
+{
   local rc=0 flow="${REPO_E3_JOB_FLOW:-two-pass}" auto=0
   [ "$flow" = single ] && auto=1
   echo "e3m: the release targets Elemental 3 ($REPO_E3_OS_IMAGE, flow $flow); this host runs \"$CURRENT_OS_VERSION\""
@@ -743,6 +766,148 @@ e3m_upgrade_os()
       echo "e3m: e3m-convert job failed with $rc before the hand-over; the old OS is unchanged; retried"
       exit "$rc" ;;
   esac
+}
+
+# ---- Upgrading a node that runs Elemental 3, with the tool's trial boot ---------------------------------------------
+# elemental3ctl runs on the host (its mount, UTS, IPC and network namespaces): it reads the host's deployment, ESP and
+# snapshots. The tool is the one this image carries, copied to the host first; "upgrade --trial" installs its boot
+# assessment unit in the running system and in the new snapshot, and a copy of itself on /var for that unit, so the
+# node's own (older) elemental3ctl plays no part.
+e3_host() { nsenter -t 1 -m -u -i -n -- "$@"; }
+
+e3_host_kind()
+{
+  # elemental1 | elemental3 | unknown, from the kernel command line (the host's, also in this container)
+  case " $(cat /proc/cmdline) " in
+    *" cos-img/filename="*) echo elemental1 ;;
+    *" root=LABEL=SYSTEM "*|*" rootflags=subvol=@/.snapshots/"*) echo elemental3 ;;
+    *) echo unknown ;;
+  esac
+}
+
+e3_status_field() { printf '%s' "$1" | yq -p=json ".$2 // \"\""; }
+
+e3_tool_stop()
+{
+  # The cause line for stop_node_upgrade: what happened, the node, and what the operator does next.
+  printf '%s | node %s | the upgrade of this node stopped and is not retried; see "elemental3ctl boot status" on the node, then start a new Upgrade' \
+    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME"
+}
+
+e3_after_confirm()
+{
+  # Harvester's own fix-ups of a converted node, run again on every new snapshot (as after the conversion)
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-units || { echo "e3m: rancher-system-agent could not be enabled; retried"; exit 1; }
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; RKE2 may run as unconfined_service_t after its next start"
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-time || echo "e3m: WARN: carry-time failed; time sync not configured from the old OS's servers"
+}
+
+# e3_wait_verdict: on the trial boot, wait for the tool's boot assessment to confirm the new snapshot or to fall back
+# (which reboots the node and ends this pod). If the unit gives no verdict in time, this job checks the node itself
+# and confirms it when it is Ready; otherwise it stops, and the default boot entry stays the previous snapshot.
+e3_wait_verdict()
+{
+  local st state waited=0 max=$(( ${REPO_E3_TRIAL_TIMEOUT:-1500} + 300 ))
+  while [ "$waited" -lt "$max" ]; do
+    st=$(e3_host "$E3_TOOL" boot status) || st=""
+    state=$(e3_status_field "$st" state)
+    case "$state" in
+      confirmed) return 0 ;;
+      rolled-back) return 1 ;;
+    esac
+    sleep 10; waited=$((waited + 10))
+  done
+  echo "e3m: the boot assessment gave no verdict within $max s: $st"
+  if e3_host /bin/sh "$E3_NODE_READY" "$HARVESTER_UPGRADE_NODE_NAME"; then
+    echo "e3m: the node is Ready on this boot; confirming the trial from the job"
+    e3_host "$E3_TOOL" boot confirm && return 0
+  fi
+  stop_node_upgrade "$(e3_tool_stop "the trial boot of snapshot $(e3_status_field "$st" trialSnapshot) got no verdict within $max s and the node is not Ready; the default boot entry still starts snapshot $(e3_status_field "$st" fallbackSnapshot)")"
+}
+
+e3m_tool_upgrade_os()
+{
+  local flow="${REPO_E3_JOB_FLOW:-two-pass}" st state booted trial fallback mark ours=0 log="$E3M_STAGING/upgrade.log" out
+  echo "e3m: the release targets \"$REPO_OS_PRETTY_NAME\" (flow $flow); this host runs Elemental 3, \"$CURRENT_OS_VERSION\""
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" stage
+  st=$(e3_host "$E3_TOOL" boot status) || { echo "e3m: elemental3ctl boot status failed; retried"; exit 1; }
+  echo "e3m: boot status: $st"
+  state=$(e3_status_field "$st" state); booted=$(e3_status_field "$st" bootedSnapshot)
+  trial=$(e3_status_field "$st" trialSnapshot); fallback=$(e3_status_field "$st" fallbackSnapshot)
+  mark=$(cat "$HOST_DIR$E3_TRIAL_MARK" 2>/dev/null || true)
+  [ -n "$trial" ] && [ "$mark" = "$HARVESTER_UPGRADE_NAME $trial" ] && ours=1
+
+  case "$state" in
+    armed)
+      if [ "$booted" = "$fallback" ]; then
+        # armed on this boot, the reboot into the trial has not happened yet
+        [ "${mark%% *}" = "$HARVESTER_UPGRADE_NAME" ] ||
+          stop_node_upgrade "$(e3_tool_stop "a trial boot of snapshot $trial is armed on this node, but not by this Upgrade")"
+        echo "$HARVESTER_UPGRADE_NAME $trial" > "$HOST_DIR$E3_TRIAL_MARK"
+        echo "e3m: snapshot $trial is armed for its trial boot; rebooting"
+        if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi
+        return
+      fi
+      # the trial boot, before the assessment unit started
+      e3_wait_verdict || true ;;
+    trial)
+      e3_wait_verdict || true ;;
+  esac
+  if [ "$state" = armed ] || [ "$state" = trial ]; then
+    st=$(e3_host "$E3_TOOL" boot status) || st=""
+    state=$(e3_status_field "$st" state); booted=$(e3_status_field "$st" bootedSnapshot)
+  fi
+
+  case "$state" in
+    confirmed)
+      if [ "$ours" = 1 ] && [ "$booted" = "$trial" ]; then
+        echo "e3m: snapshot $trial passed its trial boot and is confirmed"
+        e3_after_confirm
+        e3_host "$E3_TOOL" boot status || true
+        return
+      fi ;;
+    rolled-back)
+      if [ "$ours" = 1 ]; then
+        stop_node_upgrade "$(e3_tool_stop "$(e3_host "$E3_TOOL" boot status --cause)")"
+      fi ;;
+    trial|armed)
+      # still pending after the wait: only reached when the status could not be read
+      echo "e3m: the trial of snapshot $trial is still pending; retried"; exit 1 ;;
+  esac
+
+  # no trial of this Upgrade on this node: upgrade it, unless it runs the release's OS already
+  if [ "$REPO_OS_PRETTY_NAME" = "$CURRENT_OS_VERSION" ]; then
+    echo "e3m: this node runs \"$CURRENT_OS_VERSION\" already"
+    return
+  fi
+  HOST_DIR="$HOST_DIR" E3_IMAGE="$REPO_E3_OS_IMAGE" E3M_TOOLROOT="${E3M_TOOLROOT:-/usr/local/share/e3m/toolroot}" \
+    "$E3M_CONVERT" stage-os
+  if ! out=$(HOST_DIR="$HOST_DIR" E3M_TARGET_OS="$REPO_OS_PRETTY_NAME" "$E3M_CONVERT" upgrade-precheck); then
+    printf '%s\n' "$out"
+    stop_node_upgrade "$(e3_tool_stop "the upgrade precheck refused this node: $(printf '%s\n' "$out" | sed -n 's/^FAIL //p' | paste -sd ';' -)")"
+  fi
+  printf '%s\n' "$out"
+  # RKE2's SELinux label drop-in into the running /etc, which the tool merges into the new snapshot
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; the new snapshot may start RKE2 as unconfined_service_t"
+  mkdir -p "$(dirname "$HOST_DIR$E3_NODE_READY")"
+  install -m 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
+  echo "$HARVESTER_UPGRADE_NAME" > "$HOST_DIR$E3_TRIAL_MARK"
+  echo "e3m: elemental3ctl upgrade --trial: \"$CURRENT_OS_VERSION\" -> \"$REPO_OS_PRETTY_NAME\""
+  if ! e3_host "$E3_TOOL" --debug upgrade --os-image "dir://$E3M_STAGING/os-tree" --trial \
+      --trial-timeout "${REPO_E3_TRIAL_TIMEOUT:-1500}" --trial-root-wait "$E3_TRIAL_ROOT_WAIT" --trial-stable "$E3_TRIAL_STABLE" \
+      --trial-health-command "/bin/sh $E3_NODE_READY $HARVESTER_UPGRADE_NODE_NAME" > "$HOST_DIR$log" 2>&1; then
+    tail -30 "$HOST_DIR$log"
+    echo "e3m: elemental3ctl upgrade failed (log $log on the node); the running snapshot is unchanged and the default; retried"
+    exit 1
+  fi
+  tail -5 "$HOST_DIR$log"
+  st=$(e3_host "$E3_TOOL" boot status)
+  echo "e3m: boot status: $st"
+  trial=$(e3_status_field "$st" trialSnapshot)
+  [ "$(e3_status_field "$st" state)" = armed ] || { echo "e3m: the tool did not arm a trial boot; retried"; exit 1; }
+  echo "$HARVESTER_UPGRADE_NAME $trial" > "$HOST_DIR$E3_TRIAL_MARK"
+  echo "e3m: snapshot $trial is armed for its trial boot; rebooting"
+  if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi
 }
 
 upgrade_os() {
