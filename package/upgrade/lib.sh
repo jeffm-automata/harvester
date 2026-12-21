@@ -32,6 +32,17 @@ detect_repo()
   REPO_HARVESTER_CHART_VERSION=$(yq -e e '.harvesterChart' $release_file)
   REPO_OS_PRETTY_NAME="$(yq -e e '.os' $release_file)"
   REPO_OS_VERSION="${REPO_OS_PRETTY_NAME#Harvester }"
+  # A release that moves nodes to Elemental 3 names its target in an optional "elemental3" block. Its "os" is then
+  # the new system's PRETTY_NAME, not "Harvester <version>", so the cluster repo image tag
+  # (upgrade_manifests.sh: rancher/harvester-cluster-repo:$REPO_OS_VERSION) takes the Harvester version.
+  REPO_E3_OS_IMAGE=$(yq e '.elemental3.osImage // ""' $release_file)
+  REPO_E3_EXTENSION=$(yq e '.elemental3.extension // ""' $release_file)
+  REPO_E3_EXTENSION_SHA256=$(yq e '.elemental3.extensionSHA256 // ""' $release_file)
+  REPO_E3_TRIAL_TIMEOUT=$(yq e '.elemental3.trialTimeout // 1500' $release_file)
+  REPO_E3_JOB_FLOW=$(yq e '.elemental3.jobFlow // "two-pass"' $release_file)
+  if [ -n "$REPO_E3_OS_IMAGE" ] && [[ "$REPO_OS_PRETTY_NAME" != "Harvester "* ]]; then
+    REPO_OS_VERSION="$REPO_HARVESTER_VERSION"
+  fi
   REPO_RKE2_VERSION=$(yq -e e '.kubernetes' $release_file)
   REPO_RANCHER_VERSION=$(yq -e e '.rancher' $release_file)
   REPO_MONITORING_CHART_VERSION=$(yq -e e '.monitoringChart' $release_file)
