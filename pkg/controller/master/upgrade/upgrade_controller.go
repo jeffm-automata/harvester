@@ -20,6 +20,7 @@ import (
 	ctlcorev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/core/v1"
 	ctlstoragev1 "github.com/rancher/wrangler/v3/pkg/generated/controllers/storage/v1"
 	"github.com/sirupsen/logrus"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -385,6 +386,15 @@ func (h *upgradeHandler) OnChanged(_ string, upgrade *harvesterv1.Upgrade) (*har
 		if err != nil {
 			setUpgradeCompletedCondition(toUpdate, StateFailed, corev1.ConditionFalse, err.Error(), "")
 			return h.upgradeClient.Update(toUpdate)
+		}
+
+		// A release that moves nodes to Elemental 3 first has every node checked, changing nothing; only when every
+		// check passed are system services upgraded. A refusal fails the Upgrade (job controller) at this point.
+		if repoInfo.Release.TargetsElemental3() {
+			waiting, err := h.ensureMigrateChecks(upgrade, repoInfo)
+			if err != nil || waiting {
+				return upgrade, err
+			}
 		}
 
 		if _, err := h.jobClient.Create(applyManifestsJob(upgrade, repoInfo)); err != nil && !apierrors.IsAlreadyExists(err) {
@@ -786,6 +796,49 @@ func ensureSingleUpgrade(namespace string, upgradeCache ctlharvesterv1.UpgradeCa
 	}
 
 	return onGoingUpgrades[0], nil
+}
+
+// ensureMigrateChecks creates the Elemental 3 migration check job of every node Harvester manages (the nodes the
+// upgrade's plans select) that has none yet, and tells whether the Upgrade must wait: true until every check job
+// completed. A failed check job keeps the Upgrade waiting here; the job controller records the failure, which fails
+// the Upgrade. A node that runs Elemental 3 already passes its check (the job says so and changes nothing).
+func (h *upgradeHandler) ensureMigrateChecks(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo) (bool, error) {
+	nodes, err := h.nodeCache.List(labels.SelectorFromSet(labels.Set{harvesterManagedLabel: "true"}))
+	if err != nil {
+		return false, err
+	}
+	if len(nodes) == 0 {
+		return false, fmt.Errorf("no node with label %s=true to check for the Elemental 3 migration", harvesterManagedLabel)
+	}
+	waiting := false
+	for _, node := range nodes {
+		job, err := h.jobCache.Get(upgrade.Namespace, migrateCheckJobName(upgrade, node.Name))
+		if apierrors.IsNotFound(err) {
+			logrus.WithFields(logrus.Fields{"upgrade": upgrade.Name, "node": node.Name}).
+				Info("Creating the Elemental 3 migration check job")
+			if _, err := h.jobClient.Create(migrateCheckJob(upgrade, repoInfo, node.Name)); err != nil && !apierrors.IsAlreadyExists(err) {
+				return false, fmt.Errorf("failed to create the migration check job of node %s: %w", node.Name, err)
+			}
+			waiting = true
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !jobCompleted(job) {
+			waiting = true
+		}
+	}
+	return waiting, nil
+}
+
+func jobCompleted(job *batchv1.Job) bool {
+	for _, condition := range job.Status.Conditions {
+		if condition.Type == batchv1.JobComplete && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func getCachedRepoInfo(upgrade *harvesterv1.Upgrade) (*repoinfo.RepoInfo, error) {

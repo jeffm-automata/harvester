@@ -10,6 +10,20 @@ type HarvesterRelease struct {
 	Rancher              string `yaml:"rancher,omitempty"`
 	MonitoringChart      string `yaml:"monitoringChart,omitempty"`
 	MinUpgradableVersion string `yaml:"minUpgradableVersion,omitempty"`
+	// Elemental3 is set by a release that moves nodes to Elemental 3 (the "elemental3" block of
+	// harvester-release.yaml, read by package/upgrade/lib.sh as REPO_E3_*). Only the OS image is read here: it
+	// tells that the release targets Elemental 3.
+	Elemental3 *Elemental3Release `yaml:"elemental3,omitempty"`
+}
+
+// Elemental3Release is the part of the "elemental3" block of harvester-release.yaml the controller reads.
+type Elemental3Release struct {
+	OSImage string `yaml:"osImage,omitempty"`
+}
+
+// TargetsElemental3 tells whether the release moves nodes to Elemental 3.
+func (r HarvesterRelease) TargetsElemental3() bool {
+	return r.Elemental3 != nil && r.Elemental3.OSImage != ""
 }
 
 type RepoInfo struct {

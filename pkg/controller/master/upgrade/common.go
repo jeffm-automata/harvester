@@ -51,7 +51,12 @@ const (
 	nodeJobNoRetryExitCode = 42
 	// nodeJobNoRetryExitCodeEnv is the environment variable that carries nodeJobNoRetryExitCode into the container.
 	nodeJobNoRetryExitCodeEnv = "HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE"
-	skipManifestScript        = `
+	// migrateCheckJobDeadlineSeconds bounds a migration check job, also one whose pod never starts (for example
+	// because the upgrade image cannot be pulled): the check then fails the Upgrade instead of holding it.
+	migrateCheckJobDeadlineSeconds = 600
+	// migrateCheckJobBackoffLimit is the number of retries of a migration check job that failed without a verdict.
+	migrateCheckJobBackoffLimit = 2
+	skipManifestScript          = `
 #!/usr/bin/env sh
 set -e
 
@@ -773,6 +778,26 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 			},
 		},
 	}
+}
+
+// migrateCheckJob is the job that runs "upgrade_node.sh migrate-check" on a node: the Elemental 3 tool's
+// "elemental3ctl migrate check", which changes nothing. It is a node job like pre-drain (the same image, host
+// namespaces and podFailurePolicy: a refusal exits with nodeJobNoRetryExitCode and fails the Job at once), but bounded
+// in time and retries, and without CAP_SYS_BOOT.
+func migrateCheckJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nodeName string) *batchv1.Job {
+	job := applyNodeJob(upgrade, repoInfo, nodeName, upgradeJobTypeMigrateCheck)
+	job.Spec.ActiveDeadlineSeconds = ptr.To(int64(migrateCheckJobDeadlineSeconds))
+	job.Spec.BackoffLimit = ptr.To(int32(migrateCheckJobBackoffLimit))
+	for i := range job.Spec.Template.Spec.Containers {
+		if sc := job.Spec.Template.Spec.Containers[i].SecurityContext; sc != nil {
+			sc.Capabilities = nil
+		}
+	}
+	return job
+}
+
+func migrateCheckJobName(upgrade *harvesterv1.Upgrade, nodeName string) string {
+	return name.SafeConcatName(upgrade.Name, upgradeJobTypeMigrateCheck, nodeName)
 }
 
 func applyRestoreVMJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nodeName string) *batchv1.Job {
