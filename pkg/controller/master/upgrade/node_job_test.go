@@ -30,7 +30,8 @@ func TestApplyNodeJob_PodFailurePolicy(t *testing.T) {
 		// ordinary failures keep the default back-off
 		assert.Nil(t, job.Spec.BackoffLimit, jobType)
 
-		if assert.NotNil(t, job.Spec.PodFailurePolicy, jobType) && assert.Len(t, job.Spec.PodFailurePolicy.Rules, 1, jobType) {
+		// rule 0 fails the Job; rules 1 and 2 (the host went down, a disruption) are TestApplyNodeJob_HostLost's
+		if assert.NotNil(t, job.Spec.PodFailurePolicy, jobType) && assert.Len(t, job.Spec.PodFailurePolicy.Rules, 3, jobType) {
 			rule := job.Spec.PodFailurePolicy.Rules[0]
 			assert.Equal(t, batchv1.PodFailurePolicyActionFailJob, rule.Action, jobType)
 			if assert.NotNil(t, rule.OnExitCodes, jobType) {
@@ -50,6 +51,44 @@ func TestApplyNodeJob_PodFailurePolicy(t *testing.T) {
 				corev1.EnvVar{Name: nodeJobNoRetryExitCodeEnv, Value: strconv.Itoa(nodeJobNoRetryExitCode)}, jobType)
 		}
 	}
+}
+
+func TestApplyNodeJob_HostLost(t *testing.T) {
+	repoInfo := &repoinfo.RepoInfo{Release: repoinfo.HarvesterRelease{Harvester: testVersion}}
+	for _, jobType := range []string{upgradeJobTypePreDrain, upgradeJobTypePostDrain, upgradeJobTypeSingleNodeUpgrade, upgradeJobTypeMigrateCheck} {
+		job := applyNodeJob(newTestUpgradeBuilder().Build(), repoInfo, testNodeName, jobType)
+		if !assert.NotNil(t, job.Spec.PodFailurePolicy, jobType) || !assert.Len(t, job.Spec.PodFailurePolicy.Rules, 3, jobType) {
+			continue
+		}
+		rules := job.Spec.PodFailurePolicy.Rules
+
+		// the no-retry code is matched first: a pod that stopped on purpose fails the Job even if it was disrupted
+		assert.Equal(t, batchv1.PodFailurePolicyActionFailJob, rules[0].Action, jobType)
+
+		// a pod whose host went down (containerd's unknown exit) is not counted
+		assert.Equal(t, batchv1.PodFailurePolicyActionIgnore, rules[1].Action, jobType)
+		if assert.NotNil(t, rules[1].OnExitCodes, jobType) {
+			assert.Equal(t, batchv1.PodFailurePolicyOnExitCodesOpIn, rules[1].OnExitCodes.Operator, jobType)
+			assert.Equal(t, []int32{255}, rules[1].OnExitCodes.Values, jobType)
+			if assert.NotNil(t, rules[1].OnExitCodes.ContainerName, jobType) {
+				assert.Equal(t, nodeJobContainerName, *rules[1].OnExitCodes.ContainerName, jobType)
+			}
+		}
+		assert.Empty(t, rules[1].OnPodConditions, jobType)
+
+		// a pod Kubernetes ended for a disruption is not counted
+		assert.Equal(t, batchv1.PodFailurePolicyActionIgnore, rules[2].Action, jobType)
+		assert.Nil(t, rules[2].OnExitCodes, jobType)
+		assert.Equal(t, []batchv1.PodFailurePolicyOnPodConditionsPattern{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue}},
+			rules[2].OnPodConditions, jobType)
+
+		// the bound on host boots reaches the script that enforces it
+		assert.Contains(t, job.Spec.Template.Spec.Containers[0].Env,
+			corev1.EnvVar{Name: nodeJobMaxHostBootsEnv, Value: strconv.Itoa(nodeJobMaxHostBoots)}, jobType)
+	}
+	// the ignored code is not one the script uses
+	assert.NotEqual(t, nodeJobNoRetryExitCode, nodeJobHostLostExitCode)
+	assert.Greater(t, nodeJobMaxHostBoots, 3, "a two-pass migration with a fallback sees 3 boots of its host")
 }
 
 func TestNodeJobNoRetryExitCode(t *testing.T) {

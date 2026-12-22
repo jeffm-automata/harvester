@@ -51,6 +51,19 @@ const (
 	nodeJobNoRetryExitCode = 42
 	// nodeJobNoRetryExitCodeEnv is the environment variable that carries nodeJobNoRetryExitCode into the container.
 	nodeJobNoRetryExitCodeEnv = "HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE"
+	// nodeJobHostLostExitCode is the exit code a node job's container gets when its host went down under it: after
+	// the host is back, containerd finds the container checkpointed as running without its task and records exit code
+	// 255 with reason "Unknown" (containerd internal/cri/server/restart.go, unknownExitCode). The job's planned reboots
+	// (a two-pass OS upgrade reboots the host while its pod still runs) end every such pod this way. A rule of the
+	// node jobs' podFailurePolicy ignores these failures, so that they do not count against the Job's backoff limit;
+	// do_upgrade_node.sh never exits with 255 itself (only 0, 1 or nodeJobNoRetryExitCode), and it bounds the host
+	// boots a job may see (nodeJobMaxHostBoots), so that a host that goes down again and again still fails the job.
+	nodeJobHostLostExitCode = 255
+	// nodeJobMaxHostBoots is the number of different boots of its host a pre-drain, post-drain or single-node-upgrade
+	// job may see (its first boot included); on more, the job fails without starting the upgrade step again.
+	nodeJobMaxHostBoots = 5
+	// nodeJobMaxHostBootsEnv carries nodeJobMaxHostBoots into the container (do_upgrade_node.sh).
+	nodeJobMaxHostBootsEnv = "HARVESTER_UPGRADE_NODE_MAX_BOOTS"
 	// migrateCheckJobDeadlineSeconds bounds a migration check job, also one whose pod never starts (for example
 	// because the upgrade image cannot be pulled): the check then fails the Upgrade instead of holding it.
 	migrateCheckJobDeadlineSeconds = 600
@@ -678,8 +691,11 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 		},
 		Spec: batchv1.JobSpec{
 			TTLSecondsAfterFinished: ptr.To(int32(defaultTTLSecondsAfterFinished)),
-			// Fail the Job at once when the container exits with nodeJobNoRetryExitCode; any other failure keeps
-			// the default back-off. Requires restartPolicy Never (set below).
+			// Fail the Job at once when the container exits with nodeJobNoRetryExitCode. Do not count a pod that
+			// ended because its host went down (nodeJobHostLostExitCode), or that Kubernetes ended for a disruption
+			// (the DisruptionTarget condition: the kubelet's graceful node shutdown, a taint eviction, an eviction):
+			// the Job starts a new pod. Any other failure keeps the default back-off. Requires restartPolicy Never
+			// (set below). The rules are matched in order.
 			PodFailurePolicy: &batchv1.PodFailurePolicy{
 				Rules: []batchv1.PodFailurePolicyRule{
 					{
@@ -688,6 +704,20 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 							ContainerName: ptr.To(nodeJobContainerName),
 							Operator:      batchv1.PodFailurePolicyOnExitCodesOpIn,
 							Values:        []int32{nodeJobNoRetryExitCode},
+						},
+					},
+					{
+						Action: batchv1.PodFailurePolicyActionIgnore,
+						OnExitCodes: &batchv1.PodFailurePolicyOnExitCodesRequirement{
+							ContainerName: ptr.To(nodeJobContainerName),
+							Operator:      batchv1.PodFailurePolicyOnExitCodesOpIn,
+							Values:        []int32{nodeJobHostLostExitCode},
+						},
+					},
+					{
+						Action: batchv1.PodFailurePolicyActionIgnore,
+						OnPodConditions: []batchv1.PodFailurePolicyOnPodConditionsPattern{
+							{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue},
 						},
 					},
 				},
@@ -724,6 +754,10 @@ func applyNodeJob(upgrade *harvesterv1.Upgrade, repoInfo *repoinfo.RepoInfo, nod
 								{
 									Name:  nodeJobNoRetryExitCodeEnv,
 									Value: strconv.Itoa(nodeJobNoRetryExitCode),
+								},
+								{
+									Name:  nodeJobMaxHostBootsEnv,
+									Value: strconv.Itoa(nodeJobMaxHostBoots),
 								},
 								{
 									Name: "HARVESTER_UPGRADE_POD_NAME",

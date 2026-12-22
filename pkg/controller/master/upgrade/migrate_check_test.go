@@ -88,7 +88,7 @@ func TestMigrateCheckJob(t *testing.T) {
 		assert.EqualValues(t, migrateCheckJobBackoffLimit, *job.Spec.BackoffLimit)
 	}
 	// a refusal fails the Job at once
-	if assert.NotNil(t, job.Spec.PodFailurePolicy) && assert.Len(t, job.Spec.PodFailurePolicy.Rules, 1) {
+	if assert.NotNil(t, job.Spec.PodFailurePolicy) && assert.Len(t, job.Spec.PodFailurePolicy.Rules, 3) {
 		rule := job.Spec.PodFailurePolicy.Rules[0]
 		assert.Equal(t, batchv1.PodFailurePolicyActionFailJob, rule.Action)
 		assert.Equal(t, []int32{nodeJobNoRetryExitCode}, rule.OnExitCodes.Values)
