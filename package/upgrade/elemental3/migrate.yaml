@@ -1,0 +1,57 @@
+# Configuration of "elemental3ctl migrate" for a Harvester node: what the Elemental 3 tool needs to know to move a
+# node from Harvester's Elemental 1 disk layout to Elemental 3 in place. upgrade_node.sh copies this file to
+# /usr/local/e3-migration/migrate.yaml on the host (COS_PERSISTENT, which both systems mount) and passes it to every
+# migrate call. Generic Elemental 1 parts are the tool's; the keys below are Harvester's.
+
+# The tool's state (phase, plan, cause) and the copies of the old layout; on COS_PERSISTENT.
+stateDir: /usr/local/e3-migration/tool
+# Nodes converted by the interim script (e3m-convert, until this release) recorded their state here; the tool reads
+# it, never writes it, so that "migrate status" reports those nodes too.
+legacyStateFile: /usr/local/e3-migration/state
+
+# Programs the migration and the hook below run on the host (the tool's defaults plus the hook's).
+requiredTools: [sgdisk, sfdisk, partx, wipefs, mkfs.vfat, mkfs.btrfs, udevadm, blkid, lsblk, findmnt,
+                grub2-editenv, systemd-escape, curl, sha256sum]
+refuseEnabledUnits:
+- unit: multipathd.service
+  reason: Harvester enables multipathd only for external storage; the migration does not carry multipath
+
+# COS_OEM on the new system: its image has no /oem and its root is read-only.
+oemMountPoint: /var/lib/e3m/oem
+# Longhorn's default disk, where the installer made one.
+adoptPartitions:
+- label: HARV_LH_DEFAULT
+  mountPoint: /var/lib/harvester/defaultdisk
+# The state Harvester keeps on COS_PERSISTENT through elemental-toolkit's persistent binds.
+persistentBinds: [/etc/rancher, /etc/cni, /etc/iscsi, /etc/nvme, /opt, /var/lib/rancher, /var/lib/kubelet,
+                  /var/lib/cni, /var/lib/longhorn, /var/lib/third-party]
+# RKE2 and Rancher's system agent: their unit files, drop-ins and .env files; each enabled if it was.
+carryUnits: [rke2-server.service, rke2-agent.service, rancher-system-agent.service]
+# Enabled on the new system if the old one had it enabled and the new image ships it.
+carryIfShipped: [auditd.service]
+# The rancher user's keys become root's (the new image has no rancher user); RKE2's environment files.
+identityFiles:
+- {from: /home/rancher/.ssh/authorized_keys, to: /root/.ssh/authorized_keys, mode: "0600"}
+- {from: /etc/default/rke2-server}
+- {from: /etc/sysconfig/rke2-server}
+- {from: /etc/default/rke2-agent}
+- {from: /etc/sysconfig/rke2-agent}
+# Harvester's kernel command line (enforcing=1; the hook switches it to 0 when E3M_ENFORCING=0).
+cmdline: >-
+  console=tty1 enforcing=1 audit=1 net.ifnames=1 multipath=off intel_iommu=on amd_iommu=on iommu=pt
+  rd.emergency=reboot rd.shell=0 panic=10 systemd.crash_reboot systemd.crash_shell=0
+# /oem stays a read-write volume of the new system (Harvester's configuration files, see the hook).
+rwVolumes:
+- {path: /oem}
+# Harvester's parts of the new system: host extension, /oem, SELinux relabel unit, RKE2 label drop-in, NTP.
+prepareHook: /usr/local/e3-migration/bin/migrate-hook
+
+# The trial boot of the new system; upgrade_node.sh passes the timeout and the node's health check as flags.
+trial:
+  timeout: 1500
+  rootWait: 300
+  stable: 30
+
+# Boots of the new system through the old boot loader's stub before "migrate cleanup run" may remove COS_STATE.
+# Harvester never runs the cleanup by itself (decision D5: the old partitions stay in a tech preview).
+cleanupMinBoots: 2
