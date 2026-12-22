@@ -936,6 +936,48 @@ command_post_drain() {
   upgrade_os
 }
 
+# command_migrate_check: the read-only check, before a release that moves nodes to Elemental 3 changes anything, that
+# this node can be moved. The controller runs it on every node (job type migrate-check) once images are preloaded and
+# before system services are upgraded; a refusal fails the Upgrade with this node's name and the tool's reasons.
+# The verdict is the Elemental 3 tool's own "elemental3ctl migrate check" (UEFI, GPT, the default layout, the room for
+# the new system, the units it refuses, the tools; Secure Boot is reported). The tool runs in the host's namespaces
+# from this container's file system (/proc/<pid>/root), so nothing is copied to or written on the host.
+E3_MIGRATE_CONFIG_SRC="${E3_MIGRATE_CONFIG_SRC:-/usr/local/share/elemental3/migrate.yaml}"
+command_migrate_check()
+{
+  local root="/proc/$$/root" tool out rc fails line
+  local args=(migrate check)
+  case " $(cat /proc/cmdline) " in
+    *" root=LABEL=SYSTEM "*|*" rootflags=subvol=@/.snapshots/"*)
+      echo "migrate-check: node $HARVESTER_UPGRADE_NODE_NAME runs Elemental 3 already: nothing to migrate"
+      return 0 ;;
+  esac
+  tool="$(command -v elemental3ctl || true)"
+  if [ -z "$tool" ]; then
+    stop_node_upgrade "node $HARVESTER_UPGRADE_NODE_NAME: the upgrade image has no elemental3ctl, so the Elemental 3 migration check cannot run; nothing was changed on any node"
+  fi
+  if [ -f "$E3_MIGRATE_CONFIG_SRC" ]; then
+    args+=(--config "$root$E3_MIGRATE_CONFIG_SRC")
+  fi
+  rc=0
+  out=$(nsenter -t 1 -m -u -i -n -- "$root$tool" "${args[@]}" 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" = 0 ]; then
+    echo "migrate-check: node $HARVESTER_UPGRADE_NODE_NAME can be migrated to Elemental 3"
+    return 0
+  fi
+  fails=""
+  while IFS= read -r line; do
+    case "$line" in "FAIL "*) fails="${fails:+$fails; }${line#FAIL }" ;; esac
+  done <<< "$out"
+  if [ -z "$fails" ]; then
+    # no verdict (the tool could not gather its facts): an ordinary failure, which the Job retries
+    echo "migrate-check: elemental3ctl migrate check exited $rc without a verdict"
+    exit 1
+  fi
+  stop_node_upgrade "node $HARVESTER_UPGRADE_NODE_NAME cannot be migrated to Elemental 3: $fails | nothing was changed on any node; fix the node, then start a new Upgrade"
+}
+
 command_single_node_upgrade() {
   echo "Upgrade single node"
 
@@ -981,7 +1023,8 @@ command_single_node_upgrade() {
   upgrade_os
 }
 
-mkdir -p $UPGRADE_TMP_DIR
+# the migration check changes nothing on the host
+[ "$1" = migrate-check ] || mkdir -p $UPGRADE_TMP_DIR
 
 case $1 in
   prepare)
@@ -995,5 +1038,8 @@ case $1 in
     ;;
   single-node-upgrade)
     command_single_node_upgrade
+    ;;
+  migrate-check)
+    command_migrate_check
     ;;
 esac
