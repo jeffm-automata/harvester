@@ -55,6 +55,9 @@ const (
 	upgradeJobTypePostDrain         = "post-drain"
 	upgradeJobTypeRestoreVM         = "restore-vm"
 	upgradeJobTypeSingleNodeUpgrade = "single-node-upgrade"
+	// upgradeJobTypeMigrateCheck is the read-only job that runs the Elemental 3 tool's migration check on a node
+	// before a release that moves nodes to Elemental 3 changes anything (see migrateCheckJob).
+	upgradeJobTypeMigrateCheck = "migrate-check"
 
 	// maxNodeJobMessageLength bounds the termination message of a failed node job pod that is copied into the
 	// Upgrade's node status (the kubelet itself keeps up to 4096 bytes per container).
@@ -66,6 +69,15 @@ const (
 	nodeReasonStoppedOnPreviousOS = "StoppedOnPreviousOS"
 	// nodeMessageStoppedOnPreviousOS is the message for that reason when the job wrote no termination message.
 	nodeMessageStoppedOnPreviousOS = "The node's upgrade job stopped and was not retried; the node runs the OS it ran before the upgrade. See the job's pod log for the cause."
+
+	// nodeReasonMigrationRefused is the node status reason when the Elemental 3 migration check refused the node:
+	// the node cannot be moved to Elemental 3 by this release. The Upgrade fails before system services are upgraded
+	// and before any node is drained.
+	nodeReasonMigrationRefused = "Elemental3MigrationRefused"
+	// nodeReasonMigrationCheckFailed is the node status reason when the migration check job failed without a verdict.
+	nodeReasonMigrationCheckFailed = "Elemental3MigrationCheckFailed"
+	// nodeMessageMigrationCheckPassed is the node status message once the check passed (the state stays as it was).
+	nodeMessageMigrationCheckPassed = "Elemental 3 migration check passed"
 )
 
 // jobHandler syncs upgrade CRD status on upgrade job changes
@@ -100,6 +112,8 @@ func (h *jobHandler) OnChanged(_ string, job *batchv1.Job) (*batchv1.Job, error)
 	switch {
 	case planName != "" && nodeName != "":
 		return h.syncPlanJob(job, planName, nodeName)
+	case job.Labels[harvesterUpgradeComponentLabel] == nodeComponent && job.Labels[upgradeJobTypeLabel] == upgradeJobTypeMigrateCheck:
+		return h.syncMigrateCheckJob(job)
 	case job.Labels[harvesterUpgradeComponentLabel] == nodeComponent:
 		return h.syncNodeJob(job)
 	case job.Labels[harvesterUpgradeComponentLabel] == manifestComponent:
@@ -324,6 +338,83 @@ func boundNodeJobMessage(message string) string {
 		cut = cut[:len(cut)-1]
 	}
 	return cut + suffix
+}
+
+// syncMigrateCheckJob records the verdict of a node's Elemental 3 migration check in the Upgrade.
+//   - Failed: the node's state becomes Failed, with reason nodeReasonMigrationRefused and the job's cause (it names the
+//     node and the tool's refusals) when the check refused the node, or nodeReasonMigrationCheckFailed when the job
+//     failed without a verdict. Failed sets NodesUpgraded to False, so the Upgrade is Failed and cleaned up; at this
+//     point no system service is upgraded and no node is drained. Every refused node is recorded, also after the
+//     first one failed the Upgrade.
+//   - Complete: the node keeps its state; its message says that the check passed. The change of the Upgrade lets the
+//     upgrade controller go on when every node passed.
+//
+// Nothing is recorded once system services are being upgraded: the check is over by then.
+func (h *jobHandler) syncMigrateCheckJob(job *batchv1.Job) (*batchv1.Job, error) {
+	nodeName := job.Labels[harvesterNodeLabel]
+	upgradeName := job.Labels[harvesterUpgradeLabel]
+	if nodeName == "" || upgradeName == "" {
+		return job, nil
+	}
+	upgrade, err := h.upgradeCache.Get(h.namespace, upgradeName)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return job, nil
+		}
+		return job, err
+	}
+	if harvesterv1.SystemServicesUpgraded.GetStatus(upgrade) != "" {
+		return job, nil
+	}
+
+	toUpdate := upgrade.DeepCopy()
+	for _, condition := range job.Status.Conditions {
+		if condition.Status != v1.ConditionTrue {
+			continue
+		}
+		switch condition.Type {
+		case batchv1.JobFailed:
+			reason, message := h.migrateCheckFailureStatus(job, nodeName, condition)
+			logrus.WithFields(logrus.Fields{"job": job.Name, "node": nodeName}).
+				Infof("Elemental 3 migration check failed (%s): %s", reason, message)
+			setNodeUpgradeStatus(toUpdate, nodeName, StateFailed, reason, message)
+			harvesterv1.UpgradeCompleted.Reason(toUpdate, reason)
+			harvesterv1.UpgradeCompleted.Message(toUpdate, message)
+		case batchv1.JobComplete:
+			current, ok := upgrade.Status.NodeStatuses[nodeName]
+			if upgrade.Labels[upgradeStateLabel] != StatePreparingNodes || (ok && current.State == StateFailed) {
+				continue
+			}
+			setNodeUpgradeStatus(toUpdate, nodeName, current.State, "", nodeMessageMigrationCheckPassed)
+		}
+	}
+	if !reflect.DeepEqual(upgrade, toUpdate) {
+		if _, err := h.upgradeClient.Update(toUpdate); err != nil {
+			return job, err
+		}
+	}
+	return job, nil
+}
+
+// migrateCheckFailureStatus returns the reason and message for a failed migration check job. The message always
+// names the node.
+func (h *jobHandler) migrateCheckFailureStatus(job *batchv1.Job, nodeName string, condition batchv1.JobCondition) (string, string) {
+	terminated := h.newestFailedNodeJobContainer(job)
+	var m string
+	if terminated != nil {
+		m = boundNodeJobMessage(terminated.Message)
+	}
+	if terminated != nil && terminated.ExitCode == nodeJobNoRetryExitCode {
+		if m == "" {
+			m = fmt.Sprintf("node %s cannot be migrated to Elemental 3; see the pod log of job %s", nodeName, job.Name)
+		}
+		return nodeReasonMigrationRefused, m
+	}
+	if m == "" {
+		m = condition.Message
+	}
+	return nodeReasonMigrationCheckFailed, boundNodeJobMessage(fmt.Sprintf(
+		"the Elemental 3 migration check of node %s did not give a verdict (%s): %s", nodeName, condition.Reason, m))
 }
 
 func (h *jobHandler) syncPlanJob(job *batchv1.Job, planName string, nodeName string) (*batchv1.Job, error) {
