@@ -1,4 +1,4 @@
-# Elemental 3 OS image: e3m-convert installs or upgrades a node to this tree (it runs elemental3ctl in a chroot of it)
+# Elemental 3 OS image: elemental3ctl installs or upgrades a node to this tree (staged on the host by e3m-convert stage-os)
 ARG E3M_OS_IMAGE=registry.suse.com/beta/uc/base-os-kernel-default:16.1-76.43
 FROM registry.opensuse.org/isv/rancher/harvester/os/v1.9/main/baseos:v1.9 as baseos
 FROM ${E3M_OS_IMAGE} as e3os
@@ -57,10 +57,13 @@ COPY extra_manifests /usr/local/share/extra_manifests
 COPY migrations /usr/local/share/migrations
 COPY addons /usr/local/share/addons
 COPY upgrade-helper /usr/local/bin/
-# Moving nodes to Elemental 3: the OS tree, the Elemental 3 tool (a build input, like harvester-installer) and the
-# interim conversion script
+# Moving nodes to Elemental 3: the OS tree, the Elemental 3 tool (a build input, like harvester-installer) and
+# Harvester's host steps around it (e3m-convert)
 COPY --from=e3os / /usr/local/share/e3m/toolroot/
 COPY elemental3ctl /usr/local/bin/elemental3ctl
 COPY elemental3-interim/e3m-convert /usr/local/bin/e3m-convert
-# The health check of the trial boot after an OS upgrade of a node that runs Elemental 3 (upgrade_node.sh)
+# The health check of the trial boot of a migration or an OS upgrade (upgrade_node.sh)
 COPY elemental3/node-ready.sh /usr/local/share/elemental3/node-ready.sh
+# "elemental3ctl migrate" for a node on Elemental 1: Harvester's configuration and prepare hook (upgrade_node.sh)
+COPY elemental3/migrate.yaml /usr/local/share/elemental3/migrate.yaml
+COPY elemental3/migrate-hook.sh /usr/local/share/elemental3/migrate-hook.sh
