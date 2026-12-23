@@ -447,14 +447,21 @@ step_upgrade_precheck() {
 
 # stage-os: the OS tree the upgrade image carries (C14's Dockerfile: the release's OS image at E3M_TOOLROOT) to
 # COS_PERSISTENT, so that the tool can read it on the host as dir:// (no registry needed). Kept until it changes.
+# The id file says the tree is complete: it is written only once the tree is on stable storage, and synced itself,
+# so that after a power loss an id never stands for a tree whose files did not reach the disk (the next run then
+# stages the tree again). "sync -f" is syncfs(2) of COS_PERSISTENT.
 step_stage_os() {
   local src="${E3M_UPGRADE_TREE:-${E3M_TOOLROOT:-}}" d id
   [ -n "$src" ] && [ -d "$src/usr" ] || die "no OS tree to stage (E3M_UPGRADE_TREE or E3M_TOOLROOT: '$src')"
   d=$(hpath "$E3M/os-tree"); id="$(tree_os_name "$src") | ${E3_IMAGE:-}"
   if [ -d "$d/usr" ] && [ "$(cat "$d.id" 2>/dev/null)" = "$id" ]; then info "OS tree already staged ($id)"; return 0; fi
   rm -rf "$d.new" "$d.id"; mkdir -p "$d.new"
+  sync -f "$(dirname "$d")" || die "cannot sync $E3M"   # the old id is gone for good before the tree changes
   cp -a "$src/." "$d.new/"
-  rm -rf "$d"; mv "$d.new" "$d"; echo "$id" > "$d.id"
+  rm -rf "$d"; mv "$d.new" "$d"
+  sync -f "$d" || die "cannot sync the staged OS tree $E3M/os-tree"
+  echo "$id" > "$d.id.new"; mv "$d.id.new" "$d.id"
+  sync -f "$d.id" || die "cannot sync $E3M/os-tree.id"
   info "staged the OS tree '$id' ($(du -sm "$d" | cut -f1) MiB) at $E3M/os-tree"
 }
 
