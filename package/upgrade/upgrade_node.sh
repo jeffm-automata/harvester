@@ -760,11 +760,12 @@ e3m_upgrade_os()
 e3m_stage()
 {
   # every file durably (temporary name, sync, rename, sync of the directory; nothing written when unchanged): each
-  # pod stages them again, and a reset soon after an in-place copy left them 0 bytes long (L46 finding 4)
+  # pod stages them again, and a reset soon after an in-place copy left them 0 bytes long (L46 finding 4); the
+  # executables get the SELinux type systemd may run (L47 F3), which needs the host path: HOST_DIR is passed
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" stage
-  "$E3M_CONVERT" install-durable 644 "$E3_MIGRATE_CONFIG_SRC" "$HOST_DIR$E3_MIGRATE_CONFIG"
-  "$E3M_CONVERT" install-durable 755 "$E3_MIGRATE_HOOK_SRC" "$HOST_DIR$E3_MIGRATE_HOOK"
-  "$E3M_CONVERT" install-durable 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" install-durable 644 "$E3_MIGRATE_CONFIG_SRC" "$HOST_DIR$E3_MIGRATE_CONFIG"
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" install-durable 755 "$E3_MIGRATE_HOOK_SRC" "$HOST_DIR$E3_MIGRATE_HOOK"
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" install-durable 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
 }
 
 # e3_migrate <verb> [args]: elemental3ctl migrate on the host with Harvester's configuration, with the environment
