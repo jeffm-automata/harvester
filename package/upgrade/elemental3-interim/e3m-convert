@@ -34,6 +34,10 @@ E3M_ESP="${E3M_ESP:-/boot}"            # C16: the ESP of the new system (deploym
 RKE2_LABEL_DROPIN=e3m-c19-selinux-label.conf                 # C19: the drop-in's name in <unit>.d/
 RKE2_LABEL_UNITS="rke2-server.service rke2-agent.service"       # C19: the units it is written for (where the unit exists)
 tp() { echo "${E3M_TEST_ROOT:-}$1"; }  # C16: a host path; the offline tests point E3M_TEST_ROOT at a fake root
+# the SELinux type of every executable the job stages on the host: what the policy gives /usr/bin and /usr/local/bin,
+# and what elemental3ctl gives its own copy for the boot assessment unit (bootassessment.CopyFileType)
+E3M_EXEC_TYPE=bin_t
+E3M_NSENTER="${E3M_NSENTER:-nsenter -t 1 -m --}"   # how the upgrade container reaches the host's files and SELinux
 
 die()  { echo "ERROR: $*" >&2; exit 1; }
 info() { echo "[$(date -u +%T)] $*"; }
@@ -49,7 +53,8 @@ usage: e3m-convert <step> [options]
   stage-os                  copy the upgrade image's OS tree to /usr/local/e3-migration/os-tree (in the container)
   install-durable MODE SRC DST  replace DST (a host path as seen from here) by a copy of SRC so that a power cut
                             leaves the old file or the new one, never a short one; nothing is written when DST has
-                            SRC's content already (the job script stages its files with it)
+                            SRC's content already (the job script stages its files with it); an executable MODE
+                            also gives DST the SELinux type bin_t where the host has SELinux enabled
   upgrade-precheck [--facts FILE]  read-only: may this Elemental 3 node be upgraded to the staged OS tree?
   carry-units               on the new system: enable (and start) the units the old OS had enabled from
                             CARRY_ENABLE_UNITS (rancher-system-agent), copying missing files from the old /etc/systemd
@@ -285,7 +290,7 @@ install_rke2_label_dropins() {
   for u in $RKE2_LABEL_UNITS; do
     [ -f "$dir/$u" ] || continue
     f="$dir/$u.d/$RKE2_LABEL_DROPIN"
-    if cmp -s <(emit_rke2_label_dropin) "$f"; then out="$out $u:present"; continue; fi
+    if same_content <(emit_rke2_label_dropin) "$f"; then out="$out $u:present"; continue; fi
     mkdir -p "$dir/$u.d"; emit_rke2_label_dropin > "$f"; chmod 644 "$f"; out="$out $u:written"
   done
   echo "${out# }" | grep . || echo "no RKE2 unit in $dir"
@@ -469,21 +474,77 @@ step_stage_os() {
 }
 
 # ==== stage ==========================================================================================================
+# same_content <a> <b>: true when both hold the same bytes, false otherwise, also when either cannot be read. With
+# sha256sum (coreutils): the upgrade image has no cmp or diff (L47 F1: "cmp: command not found" in every pod, and every
+# staged file rewritten). Without sha256sum the files count as different, with no error line: a needless rewrite of a
+# file is safe (it is durable), an error line or a wrong "same" is not.
+same_content() {
+  local a b
+  [ -r "$1" ] && [ -r "$2" ] || return 1
+  if [ -f "$1" ] && [ -f "$2" ] && [ "$(stat -c %s "$1")" != "$(stat -c %s "$2")" ]; then return 1; fi
+  command -v sha256sum > /dev/null 2>&1 || return 1
+  a=$(sha256sum < "$1" 2> /dev/null) && b=$(sha256sum < "$2" 2> /dev/null) || return 1
+  [ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+# host_run <command> [args]: the command in the host's mount namespace (the upgrade container shares the host's PID
+# namespace: nsenter, as the job script's e3_host), or here on the host
+host_run() { if on_host; then "$@"; else $E3M_NSENTER "$@"; fi; }
+
+# label_exec <target as seen from here>: give a staged executable the SELinux type E3M_EXEC_TYPE where the host has
+# SELinux enabled, so that systemd may run it as a unit's ExecStart (systemd-run included). Without it a file staged
+# into /usr/local/e3-migration has the type of its directory, or none (unlabeled_t: L47 F3, "systemd-run
+# .../elemental3ctl" failed with 203/EXEC under Enforcing); the policy's own type for that path is usr_t, which systemd
+# may not execute either. Run with the host's chcon and stat, read back, and synced with the file (an fsync writes the
+# inode and its extended attributes). A relabel of /usr/local puts usr_t back; every job pod sets the type again.
+# A failure is a warning line: the job itself runs the tool through nsenter, which does not depend on the type.
+label_exec() {
+  local dst="$1" hp ctx
+  if on_host; then hp="$dst"; else
+    case "$dst" in "${HOST_DIR%/}"/*) hp="${dst#"${HOST_DIR%/}"}" ;; *) return 0 ;; esac
+  fi
+  host_run test -e /sys/fs/selinux/enforce > /dev/null 2>&1 || return 0   # SELinux not enabled on the host
+  ctx=$(host_run stat -c %C "$hp" 2> /dev/null) || ctx=""
+  case "$ctx" in *:"$E3M_EXEC_TYPE":*) return 0 ;; esac
+  if ! host_run chcon -t "$E3M_EXEC_TYPE" "$hp" > /dev/null 2>&1; then
+    info "WARNING: cannot give $hp the SELinux type $E3M_EXEC_TYPE (label ${ctx:-unknown}): a systemd unit cannot run it"
+    return 0
+  fi
+  sync "$dst" 2> /dev/null || info "WARNING: cannot sync the SELinux label of $hp"
+  case "$(host_run stat -c %C "$hp" 2> /dev/null)" in
+    *:"$E3M_EXEC_TYPE":*) info "labelled $hp $E3M_EXEC_TYPE (was ${ctx:-unknown})" ;;
+    *) info "WARNING: $hp does not have the SELinux type $E3M_EXEC_TYPE after chcon: a systemd unit cannot run it" ;;
+  esac
+}
+
+# exec_type <target as seen from here>: its SELinux type on the host, "-" where SELinux is not enabled there
+exec_type() {
+  local hp="$1" c
+  if ! on_host; then hp="${1#"${HOST_DIR%/}"}"; fi
+  host_run test -e /sys/fs/selinux/enforce > /dev/null 2>&1 || { echo -; return 0; }
+  c=$(host_run stat -c %C "$hp" 2> /dev/null) || c=""
+  echo "$c" | cut -d: -f3 | grep . || echo unknown
+}
+
 # install_durable <mode> <source> <target>: the target replaced by a copy of the source, durably. Every job pod stages
 # its files again, and a host reset seconds after an in-place copy found them 0 bytes long (L46 finding 4): the copy
 # goes to a temporary name next to the target, is synced, renamed over the target, and the directory is synced. A
-# target with the source's content already is not written (only its mode is set).
+# target with the source's content already is not written (only its mode is set). An executable (a mode with a user x
+# bit) gets the SELinux type systemd may run (label_exec), also when it was not written.
 install_durable() {
   local mode="$1" src="$2" dst="$3" dir tmp
   dir=$(dirname "$dst"); mkdir -p "$dir"
-  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
-    chmod "$mode" "$dst"; return 0
+  if [ -f "$dst" ] && same_content "$src" "$dst"; then
+    chmod "$mode" "$dst"
+  else
+    tmp="$dst.new.$$"
+    install -m "$mode" "$src" "$tmp" || { rm -f "$tmp"; die "cannot copy $src to $tmp"; }
+    sync "$tmp" || { rm -f "$tmp"; die "cannot sync $tmp"; }
+    mv -f "$tmp" "$dst" || { rm -f "$tmp"; die "cannot rename $tmp to $dst"; }
+    sync "$dir" || die "cannot sync $dir"
   fi
-  tmp="$dst.new.$$"
-  install -m "$mode" "$src" "$tmp" || { rm -f "$tmp"; die "cannot copy $src to $tmp"; }
-  sync "$tmp" || { rm -f "$tmp"; die "cannot sync $tmp"; }
-  mv -f "$tmp" "$dst" || { rm -f "$tmp"; die "cannot rename $tmp to $dst"; }
-  sync "$dir" || die "cannot sync $dir"
+  case "$mode" in *[1357]??) label_exec "$dst" ;; esac
+  return 0
 }
 
 stage_self() {  # this file to <staging>/bin, so that host steps and the new system can run it
@@ -499,7 +560,7 @@ step_stage() {
   install_durable 755 "$tool" "$d/elemental3ctl"
   # the version string names the tool's build in the Upgrade's job log; the sha256 names the exact binary
   version=$("$d/elemental3ctl" version 2>/dev/null | tail -1) || true
-  info "staged elemental3ctl ${version:-(version unknown)} (sha256 $(sha256sum "$d/elemental3ctl" | cut -c1-16)...) and e3m-convert in $d"
+  info "staged elemental3ctl ${version:-(version unknown)} (sha256 $(sha256sum "$d/elemental3ctl" | cut -c1-16)..., SELinux type $(exec_type "$d/elemental3ctl")) and e3m-convert in $d"
 }
 
 # check_args <step> [args]: refuse a malformed call before anything runs (also before the root check)
