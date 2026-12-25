@@ -835,6 +835,19 @@ e3m_migrate_step()
   tail -5 "$HOST_DIR$log"
 }
 
+# LAB ONLY: fault injection for nested tests of the migration's trial boot; not for production, drop this block with
+# its commit. A file $E3M_STAGING/lab-break on the host holding "nohealth" when arm runs gives the trial the health
+# check /bin/false, which never holds: the boot assessment fails the trial and reboots into the old system. The file
+# is removed when arm reads it.
+E3_LAB_HEALTH=""
+lab_migrate_break()
+{
+  local f="$HOST_DIR$E3M_STAGING/lab-break"
+  [ -f "$f" ] && [ "$(cat "$f")" = nohealth ] || return 0
+  rm -f "$f"; E3_LAB_HEALTH=/bin/false
+  echo "LAB ONLY: the migration's trial gets the health check $E3_LAB_HEALTH"
+}
+
 # e3m_migrate_os: on Elemental 1, the migration's sub-steps from where the node is, then the reboot into the trial
 e3m_migrate_os()
 {
@@ -878,8 +891,9 @@ e3m_migrate_os()
           "$E3M_CONVERT" stage-os
         e3m_migrate_step install --os-image "dir://$E3M_STAGING/os-tree" ;;
       arm)
+        lab_migrate_break   # LAB ONLY
         e3m_migrate_step arm --trial-timeout "${REPO_E3_TRIAL_TIMEOUT:-1500}" --trial-root-wait "$E3_TRIAL_ROOT_WAIT" \
-          --trial-stable "$E3_TRIAL_STABLE" --trial-health-command "/bin/sh $E3_NODE_READY $HARVESTER_UPGRADE_NODE_NAME" ;;
+          --trial-stable "$E3_TRIAL_STABLE" --trial-health-command "${E3_LAB_HEALTH:-/bin/sh $E3_NODE_READY $HARVESTER_UPGRADE_NODE_NAME}" ;;
       *) e3m_migrate_step "$s" ;;
     esac
   done
