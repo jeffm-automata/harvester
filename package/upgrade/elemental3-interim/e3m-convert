@@ -47,6 +47,9 @@ usage() {
 usage: e3m-convert <step> [options]
   stage                     copy elemental3ctl and this file to /usr/local/e3-migration (in the upgrade container)
   stage-os                  copy the upgrade image's OS tree to /usr/local/e3-migration/os-tree (in the container)
+  install-durable MODE SRC DST  replace DST (a host path as seen from here) by a copy of SRC so that a power cut
+                            leaves the old file or the new one, never a short one; nothing is written when DST has
+                            SRC's content already (the job script stages its files with it)
   upgrade-precheck [--facts FILE]  read-only: may this Elemental 3 node be upgraded to the staged OS tree?
   carry-units               on the new system: enable (and start) the units the old OS had enabled from
                             CARRY_ENABLE_UNITS (rancher-system-agent), copying missing files from the old /etc/systemd
@@ -466,9 +469,26 @@ step_stage_os() {
 }
 
 # ==== stage ==========================================================================================================
+# install_durable <mode> <source> <target>: the target replaced by a copy of the source, durably. Every job pod stages
+# its files again, and a host reset seconds after an in-place copy found them 0 bytes long (L46 finding 4): the copy
+# goes to a temporary name next to the target, is synced, renamed over the target, and the directory is synced. A
+# target with the source's content already is not written (only its mode is set).
+install_durable() {
+  local mode="$1" src="$2" dst="$3" dir tmp
+  dir=$(dirname "$dst"); mkdir -p "$dir"
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    chmod "$mode" "$dst"; return 0
+  fi
+  tmp="$dst.new.$$"
+  install -m "$mode" "$src" "$tmp" || { rm -f "$tmp"; die "cannot copy $src to $tmp"; }
+  sync "$tmp" || { rm -f "$tmp"; die "cannot sync $tmp"; }
+  mv -f "$tmp" "$dst" || { rm -f "$tmp"; die "cannot rename $tmp to $dst"; }
+  sync "$dir" || die "cannot sync $dir"
+}
+
 stage_self() {  # this file to <staging>/bin, so that host steps and the new system can run it
   local d; d=$(hpath "$E3M"); mkdir -p "$d/bin"
-  [ "$(realpath "$0")" = "$(realpath -m "$d/bin/e3m-convert")" ] || install -m 755 "$0" "$d/bin/e3m-convert"
+  [ "$(realpath "$0")" = "$(realpath -m "$d/bin/e3m-convert")" ] || install_durable 755 "$0" "$d/bin/e3m-convert"
 }
 
 step_stage() {
@@ -476,7 +496,7 @@ step_stage() {
   d=$(hpath "$E3M"); stage_self
   if [ -z "$tool" ]; then tool=$(command -v elemental3ctl || true); fi
   [ -n "$tool" ] && [ -x "$tool" ] || die "elemental3ctl not found (E3M_TOOL)"
-  install -m 755 "$tool" "$d/elemental3ctl"
+  install_durable 755 "$tool" "$d/elemental3ctl"
   # the version string names the tool's build in the Upgrade's job log; the sha256 names the exact binary
   version=$("$d/elemental3ctl" version 2>/dev/null | tail -1) || true
   info "staged elemental3ctl ${version:-(version unknown)} (sha256 $(sha256sum "$d/elemental3ctl" | cut -c1-16)...) and e3m-convert in $d"
@@ -489,6 +509,7 @@ check_args() {
   case "$step" in
     status|stage|stage-os|carry-units|carry-time|label-rke2) [ $# = 0 ] || bad=1 ;;
     upgrade-precheck) [ $# = 0 ] || { [ $# = 2 ] && [ "$1" = --facts ]; } || bad=1 ;;
+    install-durable) [ $# = 3 ] && [ -f "$2" ] || bad=1 ;;
   esac
   [ $bad = 0 ] || { echo "e3m-convert: bad arguments for '$step': $*" >&2; usage >&2; exit 2; }
 }
@@ -511,6 +532,7 @@ main() {
       esac ;;
     stage|stage-os) check_args "$step" "$@"
       case "$step" in stage) step_stage ;; stage-os) step_stage_os ;; esac ;;
+    install-durable) check_args "$step" "$@"; install_durable "$@" ;;
     *) echo "e3m-convert: unknown step '$step'" >&2; usage >&2; exit 2 ;;
   esac
 }
