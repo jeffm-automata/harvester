@@ -13,11 +13,16 @@ MAX_PODS=200
 # previous one. CAUSE (one line) becomes the container's termination message (/dev/termination-log, Kubernetes default
 # terminationMessagePolicy File); the controller shows it in the node's upgrade status. With a controller that passes
 # HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE, the container exits with that code (through do_upgrade_node.sh) and the
-# Job fails at once. Without it, the job exits 1 as before and do_upgrade_node.sh does not retry it in the container.
+# Job fails at once. Without it, the job exits 1 as before and do_upgrade_node.sh does not retry it in the container;
+# the Job itself still starts new pods until its backoff limit (e3_job_after_stop says so to the operator).
 stop_node_upgrade()
 {
   local cause="$1"
-  echo "[ERROR] the upgrade of this node stops and must not be retried: $cause"
+  if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ]; then
+    echo "[ERROR] the upgrade of this node stops; its Job fails now and is not retried: $cause"
+  else
+    echo "[ERROR] this pod of the node's upgrade Job stops without retrying in the pod; the Job decides about new pods: $cause"
+  fi
   printf '%s\n' "$cause" > /dev/termination-log || echo "could not write /dev/termination-log"
   if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ] && [ -n "$UPGRADE_NODE_NO_RETRY_FILE" ]; then
     touch "$UPGRADE_NODE_NO_RETRY_FILE"
@@ -754,10 +759,12 @@ e3m_upgrade_os()
 # e3m_stage: this image's tool, e3m-convert, the migrate configuration, its hook and the health check, to the host
 e3m_stage()
 {
+  # every file durably (temporary name, sync, rename, sync of the directory; nothing written when unchanged): each
+  # pod stages them again, and a reset soon after an in-place copy left them 0 bytes long (L46 finding 4)
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" stage
-  install -D -m 644 "$E3_MIGRATE_CONFIG_SRC" "$HOST_DIR$E3_MIGRATE_CONFIG"
-  install -D -m 755 "$E3_MIGRATE_HOOK_SRC" "$HOST_DIR$E3_MIGRATE_HOOK"
-  install -D -m 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
+  "$E3M_CONVERT" install-durable 644 "$E3_MIGRATE_CONFIG_SRC" "$HOST_DIR$E3_MIGRATE_CONFIG"
+  "$E3M_CONVERT" install-durable 755 "$E3_MIGRATE_HOOK_SRC" "$HOST_DIR$E3_MIGRATE_HOOK"
+  "$E3M_CONVERT" install-durable 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
 }
 
 # e3_migrate <verb> [args]: elemental3ctl migrate on the host with Harvester's configuration, with the environment
@@ -765,11 +772,39 @@ e3m_stage()
 E3_MIGRATE_ENV=()
 e3_migrate() { local v="$1"; shift; e3_host env "${E3_MIGRATE_ENV[@]}" "$E3_TOOL" migrate "$v" --config "$E3_MIGRATE_CONFIG" "$@"; }
 
+# e3_job_after_stop: what happens to this node's Job after stop_node_upgrade, for the operator. With a controller that
+# passes HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE the Job fails at once; the stock controller's Job starts new pods
+# after Kubernetes' back-off until its backoff limit, and then fails.
+e3_job_after_stop()
+{
+  if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ]; then
+    printf 'the Job fails now without a retry, the node is marked Failed and the Upgrade ends Failed'
+  else
+    printf 'the Job starts new pods after its back-off until its backoff limit and each stops the same way while the state stays; then the Job fails, the node is marked Failed and the Upgrade ends Failed'
+  fi
+}
+
 e3_migrate_stop()
 {
-  # The cause line for stop_node_upgrade during a migration: what happened, the node, what the operator does next.
-  printf '%s | node %s | the upgrade of this node stopped and is not retried; see "elemental3ctl migrate status --config %s" on the node; for a new attempt run "elemental3ctl migrate clear" there, then start a new Upgrade' \
-    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$E3_MIGRATE_CONFIG"
+  # The cause line for stop_node_upgrade during a migration that stopped (rolled back, or a state the job cannot go
+  # on from): what happened, the node, what the Job does, what the operator does next.
+  printf '%s | node %s | %s; see "elemental3ctl migrate status --config %s" on the node; for a new attempt run "elemental3ctl migrate clear" there once the migration is rolled back, then start a new Upgrade' \
+    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)" "$E3_MIGRATE_CONFIG"
+}
+
+# e3_migrate_refused <reasons>: the cause line for stop_node_upgrade when the migration check refused the node. A
+# refusal changes nothing on the node and records no migration phase, so there is nothing to clear: once the cause is
+# removed, the next check passes. The reasons come first (the controller cuts the message at 1024 bytes).
+e3_migrate_refused()
+{
+  local next
+  if [ -n "$HARVESTER_UPGRADE_NODE_NO_RETRY_EXIT_CODE" ]; then
+    next="the Job fails now without a retry, the node is marked Failed and the Upgrade ends Failed: remove the cause on the node, then start a new Upgrade"
+  else
+    next="the Job checks again in a new pod after its back-off, until its backoff limit: remove the cause on the node and the next check passes and this node's upgrade goes on in this Upgrade; if the limit is reached first, the Job fails, the node is marked Failed and the Upgrade ends Failed: then remove the cause and start a new Upgrade"
+  fi
+  printf 'the migration check refused this node: %s | node %s | nothing was changed on the node (it runs Elemental 1 as before) and no "migrate clear" is needed | %s; "elemental3ctl migrate status --config %s" on the node shows the refusal' \
+    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$next" "$E3_MIGRATE_CONFIG"
 }
 
 # e3m_fetch_extension: download the host extension HERE (the release's URL names the upgrade repo's Service, which the
@@ -829,7 +864,7 @@ e3m_migrate_os()
       check)
         if ! out=$(e3_migrate check); then
           printf '%s\n' "$out"
-          stop_node_upgrade "$(e3_migrate_stop "the migration check refused this node: $(printf '%s\n' "$out" | sed -n 's/^FAIL //p' | paste -sd ';' -)")"
+          stop_node_upgrade "$(e3_migrate_refused "$(printf '%s\n' "$out" | sed -n 's/^FAIL //p' | paste -sd ';' -)")"
         fi
         printf '%s\n' "$out" ;;
       prepare)
@@ -906,8 +941,8 @@ e3_status_field() { printf '%s' "$1" | yq -p=json ".$2 // \"\""; }
 e3_tool_stop()
 {
   # The cause line for stop_node_upgrade: what happened, the node, and what the operator does next.
-  printf '%s | node %s | the upgrade of this node stopped and is not retried; see "elemental3ctl boot status" on the node, then start a new Upgrade' \
-    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME"
+  printf '%s | node %s | %s; see "elemental3ctl boot status" on the node, then start a new Upgrade' \
+    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)"
 }
 
 e3_after_confirm()
@@ -1046,8 +1081,7 @@ e3m_tool_upgrade_os()
   printf '%s\n' "$out"
   # RKE2's SELinux label drop-in into the running /etc, which the tool merges into the new snapshot
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; the new snapshot may start RKE2 as unconfined_service_t"
-  mkdir -p "$(dirname "$HOST_DIR$E3_NODE_READY")"
-  install -m 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
+  "$E3M_CONVERT" install-durable 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
   echo "$HARVESTER_UPGRADE_NAME" > "$HOST_DIR$E3_TRIAL_MARK"
   lab_break_restore; lab_break_before   # LAB ONLY
   echo "e3m: elemental3ctl upgrade --trial: \"$CURRENT_OS_VERSION\" -> \"$REPO_OS_PRETTY_NAME\""
