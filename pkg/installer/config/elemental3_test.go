@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,9 +131,9 @@ func TestElemental3Plan_JoinSharedDisk(t *testing.T) {
 	assert.Contains(t, paths, "/oem/harvester.config")
 	assert.Contains(t, paths, "/oem/90_custom.yaml")
 	assert.Equal(t, uint32(0600), paths["/root/.ssh/authorized_keys"].Mode)
-	assert.Contains(t, string(p.Hook), "systemctl enable 'rancherd.service'")
-	assert.Contains(t, string(p.Hook), "systemctl enable 'systemd-timesyncd'")
-	assert.Contains(t, string(p.Hook), "chpasswd -e")
+	assert.Contains(t, string(p.Hook), "enable_unit 'rancherd.service'")
+	assert.Contains(t, string(p.Hook), "enable_unit 'systemd-timesyncd'")
+	assert.Contains(t, string(p.Hook), "| chpasswd ${R:+-R \"$R\"} -e\n")
 	assert.Contains(t, string(p.Hook), "PasswordAuthentication no")
 }
 
@@ -164,8 +165,8 @@ func TestElemental3Plan_CreateSeparateDataDisk(t *testing.T) {
 	assert.True(t, strings.HasPrefix(p.KernelCmdline, "console=tty1 "))
 	// the separate data disk is formatted whole by harv-install-e3 and mounted by the unit, as on Elemental 1
 	assert.NotContains(t, string(p.Description), "HARV_LH_DEFAULT")
-	assert.Contains(t, string(p.Hook), "systemctl enable 'var-lib-harvester-defaultdisk.mount'")
-	assert.Contains(t, string(p.Hook), "echo 'root:plain-password' | chpasswd\n")
+	assert.Contains(t, string(p.Hook), "enable_unit 'var-lib-harvester-defaultdisk.mount'")
+	assert.Contains(t, string(p.Hook), "echo 'root:plain-password' | chpasswd ${R:+-R \"$R\"}\n")
 }
 
 func TestElemental3Plan_CreateSharedDiskLayout(t *testing.T) {
@@ -273,7 +274,7 @@ func TestElemental3HookQuoting(t *testing.T) {
 		Users: map[string]yipSchema.User{"rancher": {PasswordHash: "it's"}}}}}}
 	p, err := NewElemental3Plan(c, cos, Elemental3Options{BaseDescription: []byte(testMediaDescription), DiskSizeBytes: 300 * gib})
 	require.NoError(t, err)
-	assert.Contains(t, string(p.Hook), `echo 'root:it'"'"'s' | chpasswd`+"\n")
+	assert.Contains(t, string(p.Hook), `echo 'root:it'"'"'s' | chpasswd ${R:+-R "$R"}`+"\n")
 }
 
 func TestWriteElemental3Plan(t *testing.T) {
@@ -300,5 +301,74 @@ func TestElemental3HookOwners(t *testing.T) {
 		Files: []yipSchema.File{{Path: "/home/x/.config", Content: "a", OwnerString: "x:users"}}}}}}
 	p, err := NewElemental3Plan(c, cos, Elemental3Options{BaseDescription: []byte(testMediaDescription), DiskSizeBytes: 300 * gib})
 	require.NoError(t, err)
-	assert.Contains(t, string(p.Hook), "chown 'x:users' '/home/x/.config'\n")
+	assert.Contains(t, string(p.Hook), `chown 'x:users' "$R"'/home/x/.config'`+"\n")
+}
+
+// TestElemental3HookRuns runs the generated hook in a scratch root: the paths of the hook are rewritten to the root,
+// systemctl is a stub. It checks the fstab lines, the bind directories and the two ways a unit is enabled.
+func TestElemental3HookRuns(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	c := testJoinConfig()
+	cos, err := ConvertToCOS(c)
+	require.NoError(t, err)
+	p, err := NewElemental3Plan(c, cos, Elemental3Options{BaseDescription: []byte(testMediaDescription), DiskSizeBytes: 300 * gib})
+	require.NoError(t, err)
+
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.MkdirAll(bin, 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "etc/systemd/system"), 0755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/lib/systemd/system"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "etc/fstab"), []byte("LABEL=SYSTEM / btrfs ro 0 0\n"), 0644))
+	for _, u := range []string{"systemd-timesyncd.service", "systemd-time-wait-sync.service"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "usr/lib/systemd/system", u), nil, 0644))
+	}
+	for _, u := range []string{"var-lib-harvester-defaultdisk.mount", "harvester-boot-commands.service"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "etc/systemd/system", u), nil, 0644))
+	}
+	for name, body := range map[string]string{
+		"systemctl": "echo \"systemctl $*\" >> " + root + "/calls\n",
+		"chpasswd":  "echo \"chpasswd $*\" >> " + root + "/calls; cat >> " + root + "/chpasswd\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0755)) //nolint:gosec // test stubs are executables
+	}
+	// the after-install-chroot commands run as they are inside the new system; not part of this run
+	hook := string(p.Hook)
+	hook = hook[:strings.Index(hook, "\n# after-install-chroot")] + "\n"
+	script := filepath.Join(root, "hook.sh")
+	require.NoError(t, os.WriteFile(script, []byte(hook), 0755)) //nolint:gosec // the hook is an executable
+	env := []string{"PATH=" + bin + ":/usr/bin:/bin", "HARVESTER_HOOK_ROOT=" + root}
+	cmd := exec.Command("sh", script)
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	fstab, err := os.ReadFile(filepath.Join(root, "etc/fstab"))
+	require.NoError(t, err)
+	assert.Equal(t, 1+len(Elemental3PersistentBinds), strings.Count(string(fstab), "\n"), string(fstab))
+	assert.Contains(t, string(fstab), "/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0\n")
+	calls, err := os.ReadFile(filepath.Join(root, "calls"))
+	require.NoError(t, err)
+	assert.Contains(t, string(calls), "systemctl --root="+root+" enable systemd-timesyncd.service\n")
+	assert.Contains(t, string(calls), "systemctl --root="+root+" enable var-lib-harvester-defaultdisk.mount\n")
+	assert.NotContains(t, string(calls), "rancherd")
+	link, err := os.Readlink(filepath.Join(root, "etc/systemd/system/multi-user.target.wants/rancherd.service"))
+	require.NoError(t, err)
+	assert.Equal(t, "/usr/lib/systemd/system/rancherd.service", link)
+	pw, err := os.ReadFile(filepath.Join(root, "chpasswd"))
+	require.NoError(t, err)
+	assert.Equal(t, "root:$6$salt$hash\n", string(pw))
+	assert.Contains(t, string(calls), "chpasswd -R "+root+" -e\n")
+	_, err = os.Stat(filepath.Join(root, "usr/local/.state/opt.bind"))
+	assert.NoError(t, err)
+
+	// a second run (elemental3ctl retried) adds no line
+	cmd = exec.Command("sh", script)
+	cmd.Env = env
+	out, err = cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+	fstab2, _ := os.ReadFile(filepath.Join(root, "etc/fstab"))
+	assert.Equal(t, string(fstab), string(fstab2))
 }

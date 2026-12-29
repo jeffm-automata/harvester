@@ -230,40 +230,55 @@ ingress-controller: traefik
 # Written by harvester-installer: Harvester's part of an Elemental 3 install. elemental3ctl runs it inside the new
 # system, after the overlay tree is in place and before the system is booted.
 set -eu
+# HARVESTER_HOOK_ROOT is empty when elemental3ctl runs the hook (it chroots into the new system); tests set it
+R="${HARVESTER_HOOK_ROOT:-}"
 
 # Persistent binds from COS_PERSISTENT, the same lines "elemental3ctl migrate" writes on a migrated node
-mkdir -p '/usr/local/.state/etc-rancher.bind' '/etc/rancher'
-grep -qxF '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/etc-cni.bind' '/etc/cni'
-grep -qxF '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/etc-iscsi.bind' '/etc/iscsi'
-grep -qxF '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/etc-nvme.bind' '/etc/nvme'
-grep -qxF '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/opt.bind' '/opt'
-grep -qxF '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/var-lib-rancher.bind' '/var/lib/rancher'
-grep -qxF '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/var-lib-kubelet.bind' '/var/lib/kubelet'
-grep -qxF '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/var-lib-cni.bind' '/var/lib/cni'
-grep -qxF '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/var-lib-longhorn.bind' '/var/lib/longhorn'
-grep -qxF '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
-mkdir -p '/usr/local/.state/var-lib-third-party.bind' '/var/lib/third-party'
-grep -qxF '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p "$R"'/usr/local/.state/etc-rancher.bind' "$R"'/etc/rancher'
+grep -qxF '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/etc-cni.bind' "$R"'/etc/cni'
+grep -qxF '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/etc-iscsi.bind' "$R"'/etc/iscsi'
+grep -qxF '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/etc-nvme.bind' "$R"'/etc/nvme'
+grep -qxF '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/opt.bind' "$R"'/opt'
+grep -qxF '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/var-lib-rancher.bind' "$R"'/var/lib/rancher'
+grep -qxF '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/var-lib-kubelet.bind' "$R"'/var/lib/kubelet'
+grep -qxF '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/var-lib-cni.bind' "$R"'/var/lib/cni'
+grep -qxF '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/var-lib-longhorn.bind' "$R"'/var/lib/longhorn'
+grep -qxF '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
+mkdir -p "$R"'/usr/local/.state/var-lib-third-party.bind' "$R"'/var/lib/third-party'
+grep -qxF '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' "$R/etc/fstab" || echo '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> "$R/etc/fstab"
 
 # The password the installer asked for, for root (the image has no rancher user)
-echo 'root:$6$salt$hash' | chpasswd -e
+echo 'root:$6$salt$hash' | chpasswd ${R:+-R "$R"} -e
 
-# Units the installer's configuration enables
-systemctl enable 'systemd-timesyncd'
-systemctl enable 'systemd-time-wait-sync'
-systemctl enable 'var-lib-harvester-defaultdisk.mount'
-systemctl enable 'rancherd.service'
-systemctl enable 'harvester-boot-commands.service'
+# Units the installer's configuration enables. A unit of the harvester-host system extension (rancherd) is not in
+# the installed system yet: the extension is merged at boot. It is enabled for multi-user.target by its link, which
+# ensure-sysext.service makes systemd follow once the extension is merged.
+enable_unit() {
+    u="$1"
+    case "$u" in *.*) ;; *) u="$u.service" ;; esac
+    if [ -e "$R/etc/systemd/system/$u" ] || [ -e "$R/usr/lib/systemd/system/$u" ]; then
+        systemctl ${R:+--root="$R"} enable "$u"
+    else
+        echo "$u is not in the installed system (a system extension's unit): linked for multi-user.target"
+        mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+        ln -sf "/usr/lib/systemd/system/$u" "$R/etc/systemd/system/multi-user.target.wants/$u"
+    fi
+}
+enable_unit 'systemd-timesyncd'
+enable_unit 'systemd-time-wait-sync'
+enable_unit 'var-lib-harvester-defaultdisk.mount'
+enable_unit 'rancherd.service'
+enable_unit 'harvester-boot-commands.service'
 
-# after-install-chroot commands of the installer's configuration
+# after-install-chroot commands of the installer's configuration (run as they are, inside the new system)
 mkdir -p /etc/ssh/sshd_config.d
 echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/99-disable-password-auth.conf
 echo 'KbdInteractiveAuthentication no' >> /etc/ssh/sshd_config.d/99-disable-password-auth.conf

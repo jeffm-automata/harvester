@@ -578,38 +578,55 @@ func (t *elemental3Translation) hook() string {
 # Written by harvester-installer: Harvester's part of an Elemental 3 install. elemental3ctl runs it inside the new
 # system, after the overlay tree is in place and before the system is booted.
 set -eu
+# HARVESTER_HOOK_ROOT is empty when elemental3ctl runs the hook (it chroots into the new system); tests set it
+R="${HARVESTER_HOOK_ROOT:-}"
 
 # Persistent binds from COS_PERSISTENT, the same lines "elemental3ctl migrate" writes on a migrated node
 `)
 	for _, bind := range Elemental3PersistentBinds {
 		line := fmt.Sprintf("%s/%s %s none bind,x-systemd.requires-mounts-for=%s 0 0",
 			Elemental3PersistentStateDir, Elemental3BindName(bind), bind, Elemental3PersistentMountPoint)
-		fmt.Fprintf(&b, "mkdir -p %s %s\n", shellQuote(path.Join(Elemental3PersistentStateDir, Elemental3BindName(bind))),
+		fmt.Fprintf(&b, "mkdir -p \"$R\"%s \"$R\"%s\n", shellQuote(path.Join(Elemental3PersistentStateDir, Elemental3BindName(bind))),
 			shellQuote(bind))
-		fmt.Fprintf(&b, "grep -qxF %s /etc/fstab || echo %s >> /etc/fstab\n", shellQuote(line), shellQuote(line))
+		fmt.Fprintf(&b, "grep -qxF %s \"$R/etc/fstab\" || echo %s >> \"$R/etc/fstab\"\n", shellQuote(line), shellQuote(line))
 	}
 	if t.password != "" {
 		b.WriteString("\n# The password the installer asked for, for root (the image has no rancher user)\n")
 		if strings.HasPrefix(t.password, "$") {
-			fmt.Fprintf(&b, "echo %s | chpasswd -e\n", shellQuote("root:"+t.password))
+			fmt.Fprintf(&b, "echo %s | chpasswd ${R:+-R \"$R\"} -e\n", shellQuote("root:"+t.password))
 		} else {
-			fmt.Fprintf(&b, "echo %s | chpasswd\n", shellQuote("root:"+t.password))
+			fmt.Fprintf(&b, "echo %s | chpasswd ${R:+-R \"$R\"}\n", shellQuote("root:"+t.password))
 		}
 	}
 	if en := uniq(t.enable); len(en) > 0 {
-		b.WriteString("\n# Units the installer's configuration enables\n")
+		b.WriteString(`
+# Units the installer's configuration enables. A unit of the harvester-host system extension (rancherd) is not in
+# the installed system yet: the extension is merged at boot. It is enabled for multi-user.target by its link, which
+# ensure-sysext.service makes systemd follow once the extension is merged.
+enable_unit() {
+    u="$1"
+    case "$u" in *.*) ;; *) u="$u.service" ;; esac
+    if [ -e "$R/etc/systemd/system/$u" ] || [ -e "$R/usr/lib/systemd/system/$u" ]; then
+        systemctl ${R:+--root="$R"} enable "$u"
+    else
+        echo "$u is not in the installed system (a system extension's unit): linked for multi-user.target"
+        mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+        ln -sf "/usr/lib/systemd/system/$u" "$R/etc/systemd/system/multi-user.target.wants/$u"
+    fi
+}
+`)
 		for _, u := range en {
-			fmt.Fprintf(&b, "systemctl enable %s\n", shellQuote(u))
+			fmt.Fprintf(&b, "enable_unit %s\n", shellQuote(u))
 		}
 	}
 	if dis := uniq(t.disable); len(dis) > 0 {
 		for _, u := range dis {
-			fmt.Fprintf(&b, "systemctl disable %s\n", shellQuote(u))
+			fmt.Fprintf(&b, "systemctl ${R:+--root=\"$R\"} disable %s\n", shellQuote(u))
 		}
 	}
 	if m := uniq(t.mask); len(m) > 0 {
 		for _, u := range m {
-			fmt.Fprintf(&b, "systemctl mask %s\n", shellQuote(u))
+			fmt.Fprintf(&b, "systemctl ${R:+--root=\"$R\"} mask %s\n", shellQuote(u))
 		}
 	}
 	var owned []Elemental3File
@@ -622,11 +639,11 @@ set -eu
 		sort.Slice(owned, func(i, j int) bool { return owned[i].Path < owned[j].Path })
 		b.WriteString("\n# Owners of the files the installer's configuration writes\n")
 		for _, f := range owned {
-			fmt.Fprintf(&b, "chown %s %s\n", shellQuote(f.Owner), shellQuote(f.Path))
+			fmt.Fprintf(&b, "chown %s \"$R\"%s\n", shellQuote(f.Owner), shellQuote(f.Path))
 		}
 	}
 	if len(t.chroot) > 0 {
-		b.WriteString("\n# after-install-chroot commands of the installer's configuration\n")
+		b.WriteString("\n# after-install-chroot commands of the installer's configuration (run as they are, inside the new system)\n")
 		for _, c := range t.chroot {
 			b.WriteString(c + "\n")
 		}
