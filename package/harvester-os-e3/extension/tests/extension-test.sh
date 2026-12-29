@@ -1,5 +1,6 @@
 #!/bin/bash
-# Offline test of package/harvester-os-e3/extension/stage-tree.sh (downloads are file:// URLs).
+# Offline test of package/harvester-os-e3/extension/stage-tree.sh (downloads are file:// URLs), etc-defaults.sh and the
+# package list.
 # Run: bash package/harvester-os-e3/extension/tests/extension-test.sh
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -78,6 +79,49 @@ newdir; inputs
 env VERSIONS_ENV="$T/versions.env" bash "$EXT/stage-tree.sh" "$TOP" "$T/harvester-installer" "$T/tree" > "$T/out" 2>&1; rc=$?
 check "6 shipped downloads.txt refuses (sha256 '-')" [ "$rc" != 0 ]
 check "6 says to fill it in" grep -q "fill it in" "$T/out"
+cleanup_t
+
+# 7. Harvester's LVM settings are staged and lvm2 is requested (L79 F3: the base OS has no lvmconfig/blkdeactivate)
+newdir; inputs
+stage; rc=$?
+L="$T/tree/usr/share/harvester-host/etc/lvm/lvmlocal.conf"
+check "7 exits 0" [ "$rc" = 0 ]
+check "7 lvmlocal.conf staged" [ -f "$L" ]
+check "7 global_filter as harvester/os2 91_lvm.yaml" grep -qxF '	global_filter = [ "r|/dev/loop.*|", "r|/dev/disk/by-path/.*longhorn.*|", "r|/dev/mapper/pvc-.*|" ]' "$L"
+check "7 one global_filter setting (harv-install-e3 strips it with sed /global_filter/d)" [ "$(grep -v '^#' "$L" | grep -c global_filter)" = 1 ]
+check "7 global_filter on one line" grep -q '^	global_filter = \[.*\]$' "$L"
+for kv in "use_devicesfile = 0" "udev_sync = 0" "udev_rules = 0" "auto_set_activation_skip = 0"; do
+    check "7 lvmlocal.conf sets $kv" grep -qxF "	$kv" "$L"
+done
+check "7 packages.txt requests lvm2" grep -qx lvm2 "$EXT/packages.txt"
+check "7 harv-install-e3 still calls lvmconfig and blkdeactivate" grep -q '^lvmconfig .*sed /global_filter/d' "$TOP/package/harvester-os-e3/files/usr/sbin/harv-install-e3"
+cleanup_t
+
+# 8. etc-defaults.sh: package files become C lines; a file the repository ships replaces the package's
+newdir
+mkdir -p "$T/up/lvm" "$T/up/iscsi" "$T/repo/lvm" "$T/out"
+echo sample > "$T/up/lvm/lvmlocal.conf"; echo pkg > "$T/up/lvm/lvm.conf"; echo i > "$T/up/iscsi/iscsid.conf"
+echo harvester > "$T/repo/lvm/lvmlocal.conf"
+printf 'lvm/lvm.conf\nlvm/lvmlocal.conf\niscsi/iscsid.conf\n' > "$T/list"
+bash "$EXT/etc-defaults.sh" "$T/up" "$T/list" "$T/repo" "$T/out" harvester-host > "$T/out.log" 2>&1; rc=$?
+C="$T/out/usr/lib/tmpfiles.d/harvester-host-etc.conf"
+check "8 exits 0" [ "$rc" = 0 ]
+check "8 package file copied" grep -qx pkg "$T/out/usr/share/harvester-host/etc/lvm/lvm.conf"
+check "8 package's lvmlocal.conf left out" [ ! -e "$T/out/usr/share/harvester-host/etc/lvm/lvmlocal.conf" ]
+check "8 says which file the repository replaces" grep -q "/etc/lvm/lvmlocal.conf of the repository" "$T/out.log"
+check "8 C line for the package file" grep -qx "C /etc/lvm/lvm.conf - - - - /usr/share/harvester-host/etc/lvm/lvm.conf" "$C"
+check "8 C line for the repository file" grep -qx "C /etc/lvm/lvmlocal.conf - - - - /usr/share/harvester-host/etc/lvm/lvmlocal.conf" "$C"
+check "8 one line per path (tmpfiles ignores a second line for a path)" [ -z "$(grep -v '^#' "$C" | awk '{print $2}' | sort | uniq -d)" ]
+check "8 parent directory line once" [ "$(grep -cx 'd /etc/lvm 0755 root root -' "$C")" = 1 ]
+check "8 iscsi file kept" grep -qx "C /etc/iscsi/iscsid.conf - - - - /usr/share/harvester-host/etc/iscsi/iscsid.conf" "$C"
+cleanup_t
+
+# 9. etc-defaults.sh without a repository etc directory: the packages' files only
+newdir
+mkdir -p "$T/up/iscsi" "$T/out"; echo i > "$T/up/iscsi/iscsid.conf"; echo iscsi/iscsid.conf > "$T/list"
+bash "$EXT/etc-defaults.sh" "$T/up" "$T/list" "$T/no-such-dir" "$T/out" harvester-host > "$T/out.log" 2>&1; rc=$?
+check "9 exits 0" [ "$rc" = 0 ]
+check "9 C line" grep -qx "C /etc/iscsi/iscsid.conf - - - - /usr/share/harvester-host/etc/iscsi/iscsid.conf" "$T/out/usr/lib/tmpfiles.d/harvester-host-etc.conf"
 cleanup_t
 
 echo "passed $PASS, failed $FAIL"

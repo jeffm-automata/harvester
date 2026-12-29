@@ -7,3 +7,8 @@ nfs-client
 # node never registers as a Rancher machine (the base OS has only libopenssl3). openssl-3 must match the base's
 # libopenssl3 (the build refuses to change base packages): needs a base OS with the repository's libopenssl3.
 openssl-3
+# harv-install-e3 deactivates LVM and device-mapper leftovers on a reused installation disk (lvmconfig, blkdeactivate)
+# before it repartitions it, as harv-install does on Elemental 1; the base OS has no lvm2 (L79 F3). Harvester's LVM
+# settings for the host: files/usr/share/harvester-host/etc/lvm/lvmlocal.conf. lvm2 must match the base's
+# device-mapper (the build refuses to change base packages).
+lvm2
