@@ -1299,11 +1299,13 @@ command_post_drain() {
 # before system services are upgraded; a refusal fails the Upgrade with this node's name and the tool's reasons.
 # The verdict is the Elemental 3 tool's own "elemental3ctl migrate check" (UEFI, GPT, the default layout, the room for
 # the new system, the units it refuses, the tools; Secure Boot is reported). The tool runs in the host's namespaces
-# from this container's file system (/proc/<pid>/root), so nothing is copied to or written on the host.
+# from this container's file system (/proc/<pid>/root), so nothing is copied to the host, and with --no-record it does
+# not keep its verdict in its state directory (stateDir of migrate.yaml, on COS_PERSISTENT): nothing is written on the
+# host. The node job's own check before the migration (e3m_migrate_os) still records it for "migrate status".
 command_migrate_check()
 {
   local root="/proc/$$/root" tool out rc fails line
-  local args=(migrate check)
+  local args=(migrate check --no-record)
   case " $(cat /proc/cmdline) " in
     *" root=LABEL=SYSTEM "*|*" rootflags=subvol=@/.snapshots/"*)
       echo "migrate-check: node $HARVESTER_UPGRADE_NODE_NAME runs Elemental 3 already: nothing to migrate"
