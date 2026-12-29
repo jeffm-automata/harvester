@@ -987,6 +987,13 @@ e3_after_confirm()
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-units || { echo "e3m: rancher-system-agent could not be enabled; retried"; exit 1; }
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; RKE2 may run as unconfined_service_t after its next start"
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-time || echo "e3m: WARN: carry-time failed; time sync not configured from the old OS's servers"
+  # Harvester's record of the release a node runs: Elemental 1's OS image carries /etc/harvester-release.yaml and
+  # harv-install-e3 puts the ISO's copy there; a migrated or upgraded Elemental 3 node gets the release this Upgrade
+  # moved it to (lib.sh detect_repo downloaded it), in the confirmed system's /etc
+  if [ -s "${release_file:-}" ]; then
+    HOST_DIR="$HOST_DIR" "$E3M_CONVERT" install-durable 644 "$release_file" "$HOST_DIR/etc/harvester-release.yaml" ||
+      echo "e3m: WARN: /etc/harvester-release.yaml not written; the node does not record the release it runs"
+  fi
 }
 
 # e3_wait_verdict: on the trial boot, wait for the tool's boot assessment to confirm the new snapshot or to fall back
