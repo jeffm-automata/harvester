@@ -124,6 +124,7 @@ func TestMigrateCheckJob(t *testing.T) {
 func preparedUpgrade(repoInfo string, nodes ...string) *harvesterv1.Upgrade {
 	b := newTestUpgradeBuilder().InitStatus().
 		WithLabel(upgradeStateLabel, StatePreparingNodes).
+		WithLabel(harvesterLatestUpgradeLabel, "true").
 		LogReadyCondition(corev1.ConditionFalse, "Disabled", "Upgrade observability is administratively disabled").
 		ImageReadyCondition(corev1.ConditionTrue, "", "").
 		RepoProvisionedCondition(corev1.ConditionTrue, "", "").
@@ -425,4 +426,52 @@ func TestJobHandler_syncMigrateCheckJob_everyRefusedNodeNamed(t *testing.T) {
 		assert.Equal(t, "node "+n+" cannot be migrated to Elemental 3: gpt: /dev/sda is not GPT", actual.Status.NodeStatuses[n].Message, n)
 	}
 	assert.Equal(t, StateFailed, actual.Labels[upgradeStateLabel])
+}
+
+// L77 (nested run, 2026-12-29): after the Upgrade had failed and been cleaned up, a later sync of its refused check job
+// (the check pod was gone with a node drain of the next Upgrade) replaced the tool's reasons with "did not give a
+// verdict" and set the cleanup label back to Pending; the Upgrade was no longer the latest, so its cleanup never ran
+// again and the webhook refused every new Upgrade.
+func TestJobHandler_syncMigrateCheckJob_endedUpgradeKeepsItsVerdict(t *testing.T) {
+	const refusal = "node test-node cannot be migrated to Elemental 3: unit:multipathd.service: multipathd.service is " +
+		"enabled | nothing was changed on any node; fix the node, then start a new Upgrade"
+	_, e3Info := testRepoInfo(t, true)
+
+	for _, tc := range []struct {
+		name   string
+		latest bool
+	}{
+		{name: "no longer the latest Upgrade: nothing recorded", latest: false},
+		{name: "still the latest Upgrade, node already Failed: the first verdict stands", latest: true},
+	} {
+		upgrade := preparedUpgrade(e3Info, testNodeName)
+		if !tc.latest {
+			delete(upgrade.Labels, harvesterLatestUpgradeLabel)
+		}
+		upgrade.Labels[upgradeStateLabel] = StateFailed
+		upgrade.Labels[upgradeCleanupLabel] = StateSucceeded
+		setNodeUpgradeStatus(upgrade, testNodeName, StateFailed, nodeReasonMigrationRefused, refusal)
+		upgrade.Labels[upgradeCleanupLabel] = StateSucceeded // setNodeUpgradeStatus marks the cleanup Pending again
+		// the job failed on exit 42, and its pod is gone: no termination message to read any more
+		job := migrateCheckJobFor(upgrade, testNodeName).Failed("PodFailurePolicy", "Container apply for pod x failed with exit code 42 matching FailJob rule at index 0").Build()
+		clientset := fake.NewSimpleClientset(upgrade, job)
+		handler := &jobHandler{
+			namespace:     harvesterSystemNamespace,
+			upgradeClient: fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+			upgradeCache:  fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+			podCache:      fakeclients.PodCache(clientset.CoreV1().Pods),
+		}
+
+		_, err := handler.OnChanged(job.Name, job)
+		assert.Nil(t, err, tc.name)
+		actual, err := handler.upgradeCache.Get(harvesterSystemNamespace, testUpgradeName)
+		if !assert.Nil(t, err, tc.name) {
+			continue
+		}
+		status := actual.Status.NodeStatuses[testNodeName]
+		assert.Equal(t, StateFailed, status.State, tc.name)
+		assert.Equal(t, nodeReasonMigrationRefused, status.Reason, tc.name)
+		assert.Equal(t, refusal, status.Message, tc.name)
+		assert.Equal(t, StateSucceeded, actual.Labels[upgradeCleanupLabel], tc.name)
+	}
 }

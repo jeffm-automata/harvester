@@ -366,6 +366,11 @@ func (h *jobHandler) syncMigrateCheckJob(job *batchv1.Job) (*batchv1.Job, error)
 	if harvesterv1.SystemServicesUpgraded.GetStatus(upgrade) != "" {
 		return job, nil
 	}
+	// Only the latest Upgrade records verdicts. An earlier one has ended and its cleanup does not run again: writing its
+	// status again would set its cleanup label back to Pending, and the webhook would refuse every new Upgrade.
+	if upgrade.Labels[harvesterLatestUpgradeLabel] != "true" {
+		return job, nil
+	}
 
 	toUpdate := upgrade.DeepCopy()
 	for _, condition := range job.Status.Conditions {
@@ -374,6 +379,11 @@ func (h *jobHandler) syncMigrateCheckJob(job *batchv1.Job) (*batchv1.Job, error)
 		}
 		switch condition.Type {
 		case batchv1.JobFailed:
+			// The first verdict stands. A later sync of the same job, for example after its pod is gone and the
+			// tool's reasons with it, must not replace the node's reasons or reopen the Upgrade's cleanup.
+			if current, ok := upgrade.Status.NodeStatuses[nodeName]; ok && current.State == StateFailed {
+				continue
+			}
 			reason, message := h.migrateCheckFailureStatus(job, nodeName, condition)
 			logrus.WithFields(logrus.Fields{"job": job.Name, "node": nodeName}).
 				Infof("Elemental 3 migration check failed (%s): %s", reason, message)
