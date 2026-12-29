@@ -221,6 +221,13 @@ step_carry_units() {
   # E3M_TEST_ROOT: empty on a node; the offline tests point it at a fake root
   local old="${E3M_TEST_ROOT:-}$OLD_ETC_SYSTEMD" here="${E3M_TEST_ROOT:-}/etc/systemd/system" u b added units=""
   [ "$(host_kind)" = elemental3 ] || die "carry-units runs on the new system; this host is $(host_kind)"
+  # A node installed with Elemental 3 (Harvester's Elemental 3 ISO) never had the old OS's /etc/systemd bind: there is
+  # nothing to carry, and its upgrades (e3_after_confirm) must not stop here. COS_PERSISTENT is mounted when its
+  # persistent state directory is there; a migrated node has the bind directory in it.
+  if [ ! -e "$old" ] && [ -d "$(tp "${OLD_ETC_SYSTEMD%/*}")" ]; then
+    info "carry-units: no old OS on this node ($OLD_ETC_SYSTEMD absent: installed with Elemental 3); nothing to carry"
+    return 0
+  fi
   [ -d "$old/system" ] || die "the old OS's /etc/systemd is not at $old (COS_PERSISTENT not mounted?)"
   units=$(carry_list "$old" "$E3M/manifest/old-unit-state.txt")
   [ -n "$units" ] || { info "carry-units: none of '$CARRY_ENABLE_UNITS' was enabled on the old OS; nothing to do"; return 0; }
