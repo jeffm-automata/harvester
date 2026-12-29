@@ -23,7 +23,7 @@ live_root() { # <console list> [cmdline]
 }
 live() { env PATH="$T/bin:/usr/bin:/bin" ROOT="$T/root" LIVE=/run/initramfs/live bash "$LIVE_SETUP" > "$T/out" 2>&1; }
 
-# L1: virtual console first (console=ttyS0 console=tty1: tty1 is the first active console)
+# L1: virtual console first (console=tty1 console=ttyS0: tty1 is the first active console)
 newdir; live_root "tty1 ttyS0"
 live; rc=$?
 check "L1 exits 0" [ "$rc" = 0 ]
@@ -41,7 +41,7 @@ check "L2 exits 0" [ "$rc" = 0 ]
 check "L2 installer on ttyS0" grep -q "start-installer.sh" "$T/root/etc/systemd/system/serial-getty@ttyS0.service.d/override.conf"
 cleanup_t
 
-# L4: serial console first (console=tty1 console=ttyS0): the installer goes on ttyS0, the console on which
+# L4: serial console first (console=ttyS0 console=tty1): the installer goes on ttyS0, the console on which
 # harvester-installer starts an automatic install (isFirstConsoleTTY), as setup-installer.sh does on Elemental 1
 newdir; live_root "ttyS0 tty1"
 live; rc=$?

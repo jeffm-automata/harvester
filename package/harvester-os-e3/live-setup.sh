@@ -43,7 +43,8 @@ ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
 EOF
 }
 
-# The installer goes on the FIRST console of /sys/class/tty/console/active (the last console= of the command line),
+# The installer goes on the FIRST console of /sys/class/tty/console/active (the first console= of the command line;
+# the kernel lists the preferred console, the last console=, at the end),
 # virtual or serial, as setup-installer.sh does on Elemental 1 media: harvester-installer starts an automatic install
 # only on that console (pkg/installer/console/tty.go isFirstConsoleTTY), so any other choice would leave an unattended
 # install waiting on a screen. A serial console whose type is 0 (no such port) is skipped.
