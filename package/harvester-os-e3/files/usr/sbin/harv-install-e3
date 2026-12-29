@@ -1,0 +1,197 @@
+#!/bin/bash -e
+# Install one Harvester node on Elemental 3 (harv-install for Elemental 3 installer media).
+#
+# harvester-installer (pkg/installer/console/install_elemental3.go) writes the plan into $HARVESTER_E3_DIR:
+#   install.yaml  the installer media's deployment description with Harvester's disk layout and command line
+#   hook.sh       Harvester's configuration hook, run by elemental3ctl inside the installed system
+#   overlay/      files of the installed system (configuration of RKE2, rancherd, the network, /oem)
+# and calls this script with the HARVESTER_* environment of harv-install. The script:
+#   1. frees the disks (LVM/MD) and clears stale labels on the data disk, as harv-install does;
+#   2. carries the live system's NetworkManager profiles and the ISO's system extensions (harvester-host.raw: the
+#      Harvester host programs) into the overlay, with the unit that reloads the units an extension brings;
+#   3. runs elemental3ctl install (partitions, OS, overlay, hook, boot loader);
+#   4. formats a separate data disk;
+#   5. places the image archives of the ISO's bundle on COS_PERSISTENT for the first boot (RKE2 and rancherd import
+#      them when they start: harv-install's "with net images" form, no containerd during the install);
+#   6. saves the installation log in /oem/install.
+set -e
+
+: "${HARVESTER_E3_DIR:?HARVESTER_E3_DIR is not set}"
+: "${HARVESTER_DEVICE:?HARVESTER_DEVICE is not set}"
+E3CTL="${E3CTL:-/usr/bin/elemental3ctl}"
+ISOMNT="${ISOMNT:-/run/initramfs/live}"
+NM_CONNECTIONS="${NM_CONNECTIONS:-/etc/NetworkManager/system-connections}"
+WORK="${HARVESTER_E3_WORK:-/run/harvester-e3}"
+DATA_DISK_FSLABEL="HARV_LH_DEFAULT"
+CLEAR_FSLABELS="$DATA_DISK_FSLABEL COS_OEM COS_STATE COS_PERSISTENT COS_RECOVERY EFI SYSTEM"
+
+MOUNTS=()
+LOOP=""
+cleanup() {
+    local rc=$?
+    sync || true
+    local i
+    for ((i=${#MOUNTS[@]}-1; i>=0; i--)); do umount "${MOUNTS[$i]}" 2>/dev/null || true; done
+    [ -z "$LOOP" ] || losetup -d "$LOOP" 2>/dev/null || true
+    return $rc
+}
+trap cleanup EXIT
+
+do_mount() { # <mount options...> <device> <dir>
+    local dir="${*: -1}"
+    mkdir -p "$dir"
+    mount "$@"
+    MOUNTS+=("$dir")
+}
+
+# the partition of the installation disk with the given filesystem label
+part_by_label() {
+    lsblk -nrpo NAME,LABEL "$HARVESTER_DEVICE" | awk -v l="$1" '$2 == l { print $1; exit }'
+}
+
+clear_disk_labels() {
+    [ -n "$HARVESTER_DATA_DISK" ] || return 0
+    echo "Assessing labels on data disk $HARVESTER_DATA_DISK partitions."
+    local part label l
+    for part in $(lsblk "$HARVESTER_DATA_DISK" -npr -oname,type | awk '$2 == "part" { print $1 }'); do
+        label=$(blkid -s LABEL -o value "$part" || true)
+        for l in $CLEAR_FSLABELS; do
+            if [ "$label" = "$l" ]; then
+                echo "Removing filesystem label $l from $part"
+                tune2fs -L "" "$part" > /dev/null || tune2fs -L "" "$part" > /dev/null
+            fi
+        done
+    done
+    udevadm settle
+}
+
+carry_network_profiles() {
+    local dst="$HARVESTER_E3_DIR/overlay/etc/NetworkManager/system-connections"
+    mkdir -p "$dst"
+    if compgen -G "$NM_CONNECTIONS/*.nmconnection" > /dev/null; then
+        cp -a "$NM_CONNECTIONS"/*.nmconnection "$dst/"
+        chmod 600 "$dst"/*.nmconnection
+    else
+        echo "WARNING: no NetworkManager profile in $NM_CONNECTIONS; the node keeps the image's network defaults"
+    fi
+}
+
+# the ISO's system extensions, for the installed system's /var/lib/extensions (the installer media load the same files
+# from /run/extensions); ensure-sysext.service as elemental3ctl customize writes it into the images it builds
+carry_extensions() {
+    if ! compgen -G "$ISOMNT/extensions/*.raw" > /dev/null; then
+        echo "ERROR: no system extension in $ISOMNT/extensions: the node would lack Harvester's host programs" >&2
+        return 1
+    fi
+    local o="$HARVESTER_E3_DIR/overlay"
+    mkdir -p "$o/var/lib/extensions" "$o/etc/systemd/system/sysinit.target.wants"
+    cp "$ISOMNT"/extensions/*.raw "$o/var/lib/extensions/"
+    chmod 644 "$o"/var/lib/extensions/*.raw
+    cat > "$o/etc/systemd/system/ensure-sysext.service" <<'UNIT'
+[Unit]
+Description=Reload systemd units provided by sysexts
+BindsTo=systemd-sysext.service
+After=systemd-sysext.service
+DefaultDependencies=no
+# Keep in sync with systemd-sysext.service
+ConditionDirectoryNotEmpty=|/etc/extensions
+ConditionDirectoryNotEmpty=|/run/extensions
+ConditionDirectoryNotEmpty=|/var/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/local/lib/extensions
+ConditionDirectoryNotEmpty=|/usr/lib/extensions
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemctl daemon-reload
+ExecStart=/usr/bin/systemctl restart --no-block sockets.target timers.target multi-user.target
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+    ln -sf ../ensure-sysext.service "$o/etc/systemd/system/sysinit.target.wants/ensure-sysext.service"
+}
+
+format_data_disk() {
+    [ -n "$HARVESTER_DATA_DISK" ] || return 0
+    echo "Formatting $HARVESTER_DATA_DISK as data disk..."
+    mkfs.ext4 -F -L "$DATA_DISK_FSLABEL" "$HARVESTER_DATA_DISK"
+}
+
+# the ISO with the image bundle: the boot medium, or the ISO at HARVESTER_ISO_URL (PXE), downloaded to COS_PERSISTENT;
+# sets BUNDLE_ROOT (not a command substitution: the mount and the loop device must be recorded for the cleanup)
+find_bundle() { # <COS_PERSISTENT mount point>
+    case "${HARVESTER_ISO_URL:-}" in
+        ""|local) BUNDLE_ROOT="$ISOMNT" ;;
+        *)
+            local iso="$1/.harvester-install.iso"
+            curl -fL --retry 5 -o "$iso" "$HARVESTER_ISO_URL"
+            LOOP=$(losetup --show -f "$iso")
+            do_mount -o ro "$LOOP" "$WORK/iso"
+            BUNDLE_ROOT="$WORK/iso"
+            ;;
+    esac
+}
+
+place_images() {
+    local dev
+    dev=$(part_by_label COS_PERSISTENT)
+    [ -n "$dev" ] || { echo "ERROR: no COS_PERSISTENT partition on $HARVESTER_DEVICE after the install" >&2; return 1; }
+    do_mount "$dev" "$WORK/persistent"
+    local rancher="$WORK/persistent/.state/var-lib-rancher.bind" src
+    find_bundle "$WORK/persistent"
+    src="$BUNDLE_ROOT"
+    if ! compgen -G "$src/bundle/harvester/images/*.tar.zst" > /dev/null; then
+        echo "WARNING: no image archives in $src/bundle: the first boot pulls every image"
+    else
+        mkdir -p "$rancher/rke2/agent/images" "$rancher/agent/images"
+        echo "Placing image archives for the first boot..."
+        cp "$src"/bundle/harvester/images/*.tar.zst "$rancher/rke2/agent/images/"
+        if compgen -G "$src/bundle/rancherd/images/*" > /dev/null; then
+            cp "$src"/bundle/rancherd/images/* "$rancher/agent/images/"
+        fi
+    fi
+    if [ -n "$LOOP" ]; then
+        umount "$WORK/iso"; unset 'MOUNTS[${#MOUNTS[@]}-1]'
+        losetup -d "$LOOP"; LOOP=""
+    fi
+    rm -f "$WORK/persistent/.harvester-install.iso"
+}
+
+save_installation_log() {
+    [ -n "${HARVESTER_INSTALLATION_LOG:-}" ] && [ -e "$HARVESTER_INSTALLATION_LOG" ] || return 0
+    local dev
+    dev=$(part_by_label SYSTEM)
+    [ -n "$dev" ] || { echo "WARNING: no SYSTEM partition; installation log not saved"; return 0; }
+    # /oem is the btrfs subvolume @/oem of SYSTEM (a read-write volume of the install description)
+    do_mount -o subvol=@/oem "$dev" "$WORK/oem"
+    mkdir -p "$WORK/oem/install"
+    sync "$HARVESTER_INSTALLATION_LOG" || true
+    cp "$HARVESTER_INSTALLATION_LOG" "$WORK/oem/install/"
+}
+
+for f in install.yaml hook.sh; do
+    [ -f "$HARVESTER_E3_DIR/$f" ] || { echo "ERROR: $HARVESTER_E3_DIR/$f is missing" >&2; exit 1; }
+done
+[ -d "$HARVESTER_E3_DIR/overlay" ] || { echo "ERROR: $HARVESTER_E3_DIR/overlay is missing" >&2; exit 1; }
+[ -x "$E3CTL" ] || { echo "ERROR: $E3CTL is missing" >&2; exit 1; }
+HARVESTER_DATA_DISK="${HARVESTER_DATA_DISK:-}"
+
+export LVM_SUPPRESS_FD_WARNINGS=1
+LVM_SYSTEM_DIR=$(mktemp -d)
+export LVM_SYSTEM_DIR
+lvmconfig | sed /global_filter/d > "${LVM_SYSTEM_DIR}/lvm.conf" || true
+blkdeactivate --lvmoptions wholevg,retry --dmoptions force,retry --errors || true
+
+clear_disk_labels
+carry_network_profiles
+carry_extensions
+
+echo "Installing Elemental 3 on $HARVESTER_DEVICE..."
+"$E3CTL" --debug install --description "$HARVESTER_E3_DIR/install.yaml" --target "$HARVESTER_DEVICE" \
+    --overlay "dir://$HARVESTER_E3_DIR/overlay" --config "$HARVESTER_E3_DIR/hook.sh"
+
+format_data_disk
+place_images
+save_installation_log
+echo "Harvester node installed on Elemental 3."

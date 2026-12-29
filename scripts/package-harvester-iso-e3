@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build the Harvester installer ISO on Elemental 3 ("route F"): Elemental 3 installer media (elemental3ctl
+# build-installer) whose live system runs harvester-installer, which installs with harv-install-e3.
+#
+# Inputs (environment):
+#   OS_IMAGE           the Elemental 3 OS image (OCI reference; SLES 16.1 base OS of the Core Platform)
+#   HOST_EXTENSION     harvester-host.raw: Harvester's host programs as a system extension (harvester-installer,
+#                      harv-install-e3, rancherd, wharfie, the harv-* scripts, the host packages)
+#   HOST_EXTENSION_SHA256  its expected sha256
+#   BUNDLE_DIR         the image bundle of Harvester's ISO build (package/harvester-os/iso/bundle: image archives,
+#                      image lists, rancherd images, the cluster repository image)
+#   RELEASE_FILE       harvester-release.yaml of the release
+#   OUTPUT_DIR, ISO_NAME
+#   E3CTL              elemental3ctl (default: elemental3ctl in PATH)
+#   STAGE_DIR          where the ISO's extra content is staged (default: $OUTPUT_DIR/iso-stage)
+# The ISO keeps Harvester's layout for what harv-install-e3 reads: /bundle and /harvester-release.yaml; the
+# extension is in /extensions, where Elemental 3 installer media load extensions from.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+TOP="$(cd "$here/.." && pwd)"
+
+: "${OS_IMAGE:?OS_IMAGE (Elemental 3 OS image) is not set}"
+: "${HOST_EXTENSION:?HOST_EXTENSION (harvester-host.raw) is not set}"
+: "${HOST_EXTENSION_SHA256:?HOST_EXTENSION_SHA256 is not set}"
+: "${BUNDLE_DIR:?BUNDLE_DIR (the image bundle) is not set}"
+: "${RELEASE_FILE:?RELEASE_FILE (harvester-release.yaml) is not set}"
+: "${OUTPUT_DIR:?OUTPUT_DIR is not set}"
+ISO_NAME="${ISO_NAME:-harvester-e3-amd64}"
+E3CTL="${E3CTL:-elemental3ctl}"
+STAGE_DIR="${STAGE_DIR:-$OUTPUT_DIR/iso-stage}"
+LIVE_SETUP="$TOP/package/harvester-os-e3/live-setup.sh"
+# the live system's command line: Harvester's console defaults; the installed system's comes from the installer
+LIVE_CMDLINE="${LIVE_CMDLINE:-console=tty1 rd.emergency=reboot rd.shell=0 panic=10}"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+[ "$(basename "$HOST_EXTENSION")" = harvester-host.raw ] ||
+    die "the extension file must be named harvester-host.raw (systemd-sysext takes the name from the file)"
+echo "$HOST_EXTENSION_SHA256  $HOST_EXTENSION" | sha256sum -c --quiet - || die "$HOST_EXTENSION does not match its sha256"
+compgen -G "$BUNDLE_DIR/harvester/images/*.tar.zst" > /dev/null ||
+    die "$BUNDLE_DIR has no image archives (harvester/images/*.tar.zst): the ISO could not install without network"
+[ -f "$BUNDLE_DIR/metadata.yaml" ] || die "$BUNDLE_DIR/metadata.yaml is missing"
+[ -f "$RELEASE_FILE" ] || die "$RELEASE_FILE is missing"
+[ -f "$LIVE_SETUP" ] || die "$LIVE_SETUP is missing"
+command -v "$E3CTL" > /dev/null || die "$E3CTL not found"
+
+# stage only what this script owns; never remove a directory it did not make
+if [ -e "$STAGE_DIR" ]; then
+    [ -f "$STAGE_DIR/.harvester-iso-stage" ] || die "$STAGE_DIR exists and is not a stage directory of this script"
+    rm -rf -- "${STAGE_DIR:?}/extensions" "${STAGE_DIR:?}/bundle" "${STAGE_DIR:?}/harvester-release.yaml"
+fi
+mkdir -p "$STAGE_DIR/extensions" "$OUTPUT_DIR"
+touch "$STAGE_DIR/.harvester-iso-stage"
+cp "$HOST_EXTENSION" "$STAGE_DIR/extensions/harvester-host.raw"
+cp -R "$BUNDLE_DIR" "$STAGE_DIR/bundle"
+cp "$RELEASE_FILE" "$STAGE_DIR/harvester-release.yaml"
+chmod -R a=r,u+w,a+X "$STAGE_DIR/bundle"
+
+"$E3CTL" --debug build-installer --type iso --os-image "$OS_IMAGE" --overlay "dir://$STAGE_DIR" \
+    --config "$LIVE_SETUP" --cmdline "$LIVE_CMDLINE" --name "$ISO_NAME" --output "$OUTPUT_DIR"
+
+iso="$OUTPUT_DIR/$ISO_NAME.iso"
+[ -f "$iso" ] || die "elemental3ctl did not write $iso"
+( cd "$OUTPUT_DIR" && sha256sum "$ISO_NAME.iso" > "$ISO_NAME.iso.sha256" )
+echo "ISO: $iso"
