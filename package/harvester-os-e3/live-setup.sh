@@ -43,6 +43,10 @@ ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
 EOF
 }
 
+# The installer goes on the FIRST console of /sys/class/tty/console/active (the last console= of the command line),
+# virtual or serial, as setup-installer.sh does on Elemental 1 media: harvester-installer starts an automatic install
+# only on that console (pkg/installer/console/tty.go isFirstConsoleTTY), so any other choice would leave an unattended
+# install waiting on a screen. A serial console whose type is 0 (no such port) is skipped.
 started=""
 read -r -a ttys < "$ROOT/sys/class/tty/console/active"
 for tty in "${ttys[@]}"; do
@@ -52,15 +56,11 @@ for tty in "${ttys[@]}"; do
         started="getty@${tty}.service"
         break
     fi
+    [ "$(cat "$ROOT/sys/class/tty/$tty/type" 2>/dev/null || echo 0)" != 0 ] || continue
+    drop_in "$ROOT/etc/systemd/system/serial-getty@${tty}.service.d"
+    started="serial-getty@${tty}.service"
+    break
 done
-if [ -z "$started" ]; then
-    for tty in "${ttys[@]}"; do
-        [ "$(cat "$ROOT/sys/class/tty/$tty/type" 2>/dev/null || echo 0)" != 0 ] || continue
-        drop_in "$ROOT/etc/systemd/system/serial-getty@${tty}.service.d"
-        started="serial-getty@${tty}.service"
-        break
-    done
-fi
 [ -n "$started" ] || { echo "no console for the installer" >&2; exit 1; }
 # the first console's autologin of elemental3ctl's media is not wanted; the unit picks up the drop-in when it starts
 systemctl daemon-reload || true

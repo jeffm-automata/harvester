@@ -23,8 +23,8 @@ live_root() { # <console list> [cmdline]
 }
 live() { env PATH="$T/bin:/usr/bin:/bin" ROOT="$T/root" LIVE=/run/initramfs/live bash "$LIVE_SETUP" > "$T/out" 2>&1; }
 
-# L1: virtual console first
-newdir; live_root "ttyS0 tty1"
+# L1: virtual console first (console=ttyS0 console=tty1: tty1 is the first active console)
+newdir; live_root "tty1 ttyS0"
 live; rc=$?
 check "L1 exits 0" [ "$rc" = 0 ]
 check "L1 installer on tty1" grep -q "start-installer.sh" "$T/root/etc/systemd/system/getty@tty1.service.d/override.conf"
@@ -39,6 +39,24 @@ newdir; live_root "ttyS0"
 live; rc=$?
 check "L2 exits 0" [ "$rc" = 0 ]
 check "L2 installer on ttyS0" grep -q "start-installer.sh" "$T/root/etc/systemd/system/serial-getty@ttyS0.service.d/override.conf"
+cleanup_t
+
+# L4: serial console first (console=tty1 console=ttyS0): the installer goes on ttyS0, the console on which
+# harvester-installer starts an automatic install (isFirstConsoleTTY), as setup-installer.sh does on Elemental 1
+newdir; live_root "ttyS0 tty1"
+live; rc=$?
+check "L4 exits 0" [ "$rc" = 0 ]
+check "L4 installer on ttyS0" grep -q "start-installer.sh" "$T/root/etc/systemd/system/serial-getty@ttyS0.service.d/override.conf"
+check "L4 not on tty1" [ ! -e "$T/root/etc/systemd/system/getty@tty1.service.d" ]
+cleanup_t
+
+# L5: a serial console of type 0 (no such port) is skipped for the next active console
+newdir; live_root "ttyS0 tty1"
+echo 0 > "$T/root/sys/class/tty/ttyS0/type"
+live; rc=$?
+check "L5 exits 0" [ "$rc" = 0 ]
+check "L5 installer on tty1" grep -q "start-installer.sh" "$T/root/etc/systemd/system/getty@tty1.service.d/override.conf"
+check "L5 not on ttyS0" [ ! -e "$T/root/etc/systemd/system/serial-getty@ttyS0.service.d" ]
 cleanup_t
 
 # L3: disabled on the command line
