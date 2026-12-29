@@ -168,6 +168,10 @@ func NewElemental3Plan(c *HarvesterConfig, cos *yipSchema.YipConfig, opts Elemen
 	if c.Install.Mode != ModeInstall {
 		t.enable = append(t.enable, "rancherd.service")
 	}
+	// SSH: the Elemental 1 image enables sshd; the Elemental 3 base OS ships it disabled. Root logs in with keys only,
+	// as on a migrated node (migrate-hook.sh writes the same drop-in).
+	t.file("/etc/ssh/sshd_config.d/10-harvester.conf", []byte("PermitRootLogin prohibit-password\n"), 0644, "")
+	t.enable = append(t.enable, "sshd.service")
 	// Harvester's console (harvester-installer in dashboard mode) on the first virtual console, which the Elemental 1
 	// image sets up on every boot (system/oem/91_installer.yaml, setup-installer.sh)
 	t.file("/etc/rancher/installer/env", []byte(elemental3ConsoleEnv), 0644, "")

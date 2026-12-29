@@ -95,6 +95,8 @@ blacklist {
   }
 }
 (no newline at end)
+=== file /etc/ssh/sshd_config.d/10-harvester.conf mode 0644 owner ""
+PermitRootLogin prohibit-password
 === file /etc/sysctl.d/90-harvester.conf mode 0644 owner ""
 # Written by harvester-installer (yip sysctl of the installer's configuration)
 kernel.printk = 4 4 1 7
@@ -276,6 +278,7 @@ enable_unit 'systemd-timesyncd'
 enable_unit 'systemd-time-wait-sync'
 enable_unit 'var-lib-harvester-defaultdisk.mount'
 enable_unit 'rancherd.service'
+enable_unit 'sshd.service'
 enable_unit 'harvester-boot-commands.service'
 
 # after-install-chroot commands of the installer's configuration (run as they are, inside the new system)

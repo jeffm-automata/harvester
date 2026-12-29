@@ -136,6 +136,9 @@ func TestElemental3Plan_JoinSharedDisk(t *testing.T) {
 	assert.Contains(t, paths, "/oem/90_custom.yaml")
 	assert.Equal(t, uint32(0600), paths["/root/.ssh/authorized_keys"].Mode)
 	assert.Contains(t, string(p.Hook), "enable_unit 'rancherd.service'")
+	// sshd is enabled (the Elemental 3 base OS ships it disabled), root with keys only as on a migrated node
+	assert.Contains(t, string(p.Hook), "enable_unit 'sshd.service'")
+	assert.Equal(t, "PermitRootLogin prohibit-password\n", string(paths["/etc/ssh/sshd_config.d/10-harvester.conf"].Content))
 	assert.Contains(t, string(p.Hook), "enable_unit 'systemd-timesyncd'")
 	assert.Contains(t, string(p.Hook), "| chpasswd ${R:+-R \"$R\"} -e\n")
 	assert.Contains(t, string(p.Hook), "PasswordAuthentication no")

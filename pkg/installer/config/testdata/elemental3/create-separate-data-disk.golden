@@ -81,6 +81,8 @@ node-1
 === file /etc/multipath/conf.d/99-longhorn.conf mode 0644 owner ""
 blacklist {}
 (no newline at end)
+=== file /etc/ssh/sshd_config.d/10-harvester.conf mode 0644 owner ""
+PermitRootLogin prohibit-password
 === file /etc/systemd/system/getty@tty1.service.d/90-harvester-console.conf mode 0644 owner ""
 [Service]
 EnvironmentFile=-/etc/rancher/installer/env
@@ -180,4 +182,5 @@ enable_unit() {
 }
 enable_unit 'var-lib-harvester-defaultdisk.mount'
 enable_unit 'rancherd.service'
+enable_unit 'sshd.service'
 enable_unit 'harvester-boot-commands.service'
