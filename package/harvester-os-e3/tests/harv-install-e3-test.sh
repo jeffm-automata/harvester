@@ -74,6 +74,7 @@ check "1 release file in the overlay's /etc" grep -qx "harvester: v1.9.0" "$T/pl
 check "1 COS_PERSISTENT mounted" grep -qx "mount /dev/vda3 $T/work/persistent" "$T/calls"
 check "1 RKE2 image archives for the first boot" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/harvester-images.tar.zst" ]
 check "1 RKE2 image import cache turned on (empty .cache.json)" bash -c "f='$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/.cache.json'; [ -f \"\$f\" ] && [ ! -s \"\$f\" ]"
+check "1 RKE2 image archives have whole-second mtimes (the import cache compares them in seconds)" bash -c "for f in '$T'/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/*.tar.zst; do case \$(stat -c %y \"\$f\") in *.000000000*) ;; *) exit 1 ;; esac; done"
 check "1 rancherd image archives" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/agent/images/rancherd-bootstrap-images.tar.zst" ]
 check "1 log saved to /oem/install" [ -f "$T/work/oem/install/install.log" ]
 check "1 /oem mounted as subvolume" grep -qx "mount -o subvol=@/oem /dev/vda2 $T/work/oem" "$T/calls"

@@ -159,6 +159,13 @@ place_images() {
         # unchanged archives on later starts (k3s pkg/agent/containerd/watcher.go loadCache/syncCache; an empty file
         # turns it on). Without it, the RKE2 restart of the system agent's first plan re-imports the whole bundle.
         : > "$rancher/rke2/agent/images/.cache.json"
+        # the cache keeps each archive's mtime with whole seconds (metav1.Time, RFC 3339) and re-imports an archive whose
+        # mtime is later than that (watcher.go: file.ModTime().After(cached)); a copy has a sub-second mtime, which
+        # would always be later, so the archives get whole-second mtimes (rounded down)
+        local f
+        for f in "$rancher"/rke2/agent/images/*.tar.zst; do
+            touch -m -d "@$(stat -c %Y "$f")" "$f"
+        done
         if compgen -G "$src/bundle/rancherd/images/*" > /dev/null; then
             cp "$src"/bundle/rancherd/images/* "$rancher/agent/images/"
         fi
