@@ -21,7 +21,7 @@ SRC="$(realpath "${1:?harvester checkout}")"
 INSTALLER="$(realpath "${2:?harvester-installer binary}")"
 OUT="$(realpath -m "${3:?output directory}")"
 # shellcheck source=/dev/null
-. "$here/versions.env"
+. "${VERSIONS_ENV:-$here/versions.env}"
 NAME=harvester-host
 W="$(realpath -m "${WORKDIR:-$OUT/work}")"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1794528000}"
