@@ -109,11 +109,11 @@ net.ipv6.conf.lo.disable_ipv6 = 0
 === file /etc/systemd/system/getty@tty1.service.d/90-harvester-console.conf mode 0644 owner ""
 [Service]
 EnvironmentFile=-/etc/rancher/installer/env
-ExecStartPre=/usr/bin/setterm --msg off
+ExecStartPre=-/usr/bin/setterm --msg off
 ExecStartPre=/usr/bin/kill -s 55 1
 ExecStopPost=/usr/bin/kill -s 54 1
 ExecStart=
-ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
+ExecStart=-/usr/bin/start-installer.sh
 === file /etc/systemd/system/harvester-boot-commands.service mode 0644 owner ""
 [Unit]
 Description=Harvester: commands of the installer's configuration, on every boot

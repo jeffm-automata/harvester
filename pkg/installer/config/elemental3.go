@@ -732,11 +732,14 @@ KUBECONFIG=/etc/rancher/rke2/rke2.yaml
 PATH=/var/lib/rancher/rke2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 `
 
+// elemental3ConsoleDropIn runs the console as the service's own process on tty1 (getty@'s StandardInput=tty), not as
+// agetty's login program: under Elemental 3's enforcing SELinux policy a program agetty starts stays in getty_t, which
+// may not read the cluster's kubeconfig nor connect to it; a service started from bin_t runs as unconfined_service_t.
 const elemental3ConsoleDropIn = `[Service]
 EnvironmentFile=-/etc/rancher/installer/env
-ExecStartPre=/usr/bin/setterm --msg off
+ExecStartPre=-/usr/bin/setterm --msg off
 ExecStartPre=/usr/bin/kill -s 55 1
 ExecStopPost=/usr/bin/kill -s 54 1
 ExecStart=
-ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
+ExecStart=-/usr/bin/start-installer.sh
 `

@@ -33,13 +33,17 @@ drop_in() { # <unit directory>
     cat > "$1/override.conf" <<'EOF'
 [Service]
 EnvironmentFile=-/etc/rancher/installer/env
-# Do not show kernel messages on this TTY, it messes up the installer UI
-ExecStartPre=/usr/bin/setterm --msg off
+# Do not show kernel messages on this TTY, it messes up the installer UI (a serial console does not support it)
+ExecStartPre=-/usr/bin/setterm --msg off
 # Disable systemd messages before starting the installer (SIGRTMIN+21), enable them after (SIGRTMIN+20)
 ExecStartPre=/usr/bin/kill -s 55 1
 ExecStopPost=/usr/bin/kill -s 54 1
+# The installer is the service's own process on the unit's TTY (StandardInput=tty, TTYPath=/dev/%I of getty@ and
+# serial-getty@), not agetty's login program: under the enforcing SELinux policy of Elemental 3 a program agetty starts
+# stays in getty_t, which may not connect to the config URL nor install; a service started from bin_t runs as
+# unconfined_service_t
 ExecStart=
-ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
+ExecStart=-/usr/bin/start-installer.sh
 EOF
 }
 

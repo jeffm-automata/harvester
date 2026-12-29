@@ -28,6 +28,8 @@ newdir; live_root "tty1 ttyS0"
 live; rc=$?
 check "L1 exits 0" [ "$rc" = 0 ]
 check "L1 installer on tty1" grep -q "start-installer.sh" "$T/root/etc/systemd/system/getty@tty1.service.d/override.conf"
+check "L1 installer is the service's process, not agetty's login program" grep -qx "ExecStart=-/usr/bin/start-installer.sh" "$T/root/etc/systemd/system/getty@tty1.service.d/override.conf"
+check "L1 no agetty" sh -c "! grep -q ^ExecStart=.*agetty \"\$1\"" _ "$T/root/etc/systemd/system/getty@tty1.service.d/override.conf"
 check "L1 not on the serial console" [ ! -e "$T/root/etc/systemd/system/serial-getty@ttyS0.service.d" ]
 check "L1 Elemental 3 backend selected" grep -qx "HARVESTER_INSTALL_BACKEND=elemental3" "$T/root/etc/rancher/installer/env"
 check "L1 extensions of the ISO linked" [ "$(readlink "$T/root/run/extensions")" = /run/initramfs/live/extensions ]
