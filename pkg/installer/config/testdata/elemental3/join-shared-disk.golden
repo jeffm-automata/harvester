@@ -1,0 +1,270 @@
+=== kernel command line
+console=ttyS0 console=tty1 enforcing=1 audit=1 net.ifnames=1 multipath=off intel_iommu=on amd_iommu=on iommu=pt rd.emergency=reboot rd.shell=0 panic=10 systemd.crash_reboot systemd.crash_shell=0
+=== description
+# Written by harvester-installer: the installer media's description with Harvester's disk layout
+bootloader:
+  kernelCmdline: console=ttyS0 console=tty1 enforcing=1 audit=1 net.ifnames=1 multipath=off intel_iommu=on amd_iommu=on iommu=pt rd.emergency=reboot rd.shell=0 panic=10 systemd.crash_reboot systemd.crash_shell=0
+  name: grub
+disks:
+  - partitions:
+      - fileSystem: vfat
+        label: EFI
+        mountOpts:
+          - defaults
+          - x-systemd.automount
+        mountPoint: /boot
+        role: efi
+        size: 1024
+      - fileSystem: btrfs
+        label: SYSTEM
+        mountOpts:
+          - ro=vfs
+        mountPoint: /
+        role: system
+        rwVolumes:
+          - mountOpts:
+              - x-initrd.mount
+            noCopyOnWrite: true
+            path: /var
+          - mountOpts:
+              - x-initrd.mount
+            path: /root
+          - mountOpts:
+              - x-initrd.mount
+            path: /etc
+            snapshotted: true
+          - mountOpts:
+              - x-initrd.mount
+            path: /srv
+          - mountOpts:
+              - x-initrd.mount
+            path: /home
+          - path: /oem
+        size: 22528
+      - fileSystem: ext4
+        label: COS_PERSISTENT
+        mountOpts:
+          - defaults
+          - x-initrd.mount
+        mountPoint: /usr/local
+        role: generic
+        size: 153600
+      - fileSystem: ext4
+        label: HARV_LH_DEFAULT
+        role: generic
+        size: 0
+    target: /dev/vda
+firmware:
+  entries: []
+security:
+  cryptoPolicy: default
+snapshotter:
+  name: snapper
+sourceOS:
+  uri: dir:///run/initramfs/live/LiveOS/rootfs
+=== directories
+/etc/multipath/conf.d
+/etc/sysctl.d
+/root/.ssh
+/usr/local/.state/etc-cni.bind
+/usr/local/.state/etc-iscsi.bind
+/usr/local/.state/etc-nvme.bind
+/usr/local/.state/etc-rancher.bind
+/usr/local/.state/etc-rancher.bind/rke2/config.yaml.d
+/usr/local/.state/opt.bind
+/usr/local/.state/var-lib-cni.bind
+/usr/local/.state/var-lib-kubelet.bind
+/usr/local/.state/var-lib-longhorn.bind
+/usr/local/.state/var-lib-rancher.bind
+/usr/local/.state/var-lib-third-party.bind
+/var/lib/harvester/defaultdisk
+=== file /etc/environment mode 0644 owner ""
+http_proxy="http://proxy.example:3128"
+=== file /etc/harvester/boot-commands.sh mode 0700 owner ""
+#!/bin/sh
+# Written by harvester-installer: the commands Harvester's yip stage ran on every boot on Elemental 1
+modprobe kvm
+rm -f /var/lib/kubelet/cpu_manager_state
+=== file /etc/hostname mode 0644 owner ""
+node-2
+=== file /etc/multipath/conf.d/99-longhorn.conf mode 0644 owner ""
+blacklist {
+  device {
+    vendor "IET"
+    product "VIRTUAL-DISK"
+  }
+}
+(no newline at end)
+=== file /etc/sysctl.d/90-harvester.conf mode 0644 owner ""
+# Written by harvester-installer (yip sysctl of the installer's configuration)
+kernel.printk = 4 4 1 7
+net.ipv6.conf.all.disable_ipv6 = 0
+net.ipv6.conf.default.disable_ipv6 = 0
+net.ipv6.conf.lo.disable_ipv6 = 0
+=== file /etc/sysctl.d/zz-harvester-enable-ipv6.conf mode 0644 owner ""
+# Written by harvester-installer: overrides /etc/sysctl.d/ipv6.conf
+net.ipv6.conf.all.disable_ipv6 = 0
+net.ipv6.conf.default.disable_ipv6 = 0
+net.ipv6.conf.lo.disable_ipv6 = 0
+=== file /etc/systemd/system/getty@tty1.service.d/90-harvester-console.conf mode 0644 owner ""
+[Service]
+EnvironmentFile=-/etc/rancher/installer/env
+ExecStartPre=/usr/bin/setterm --msg off
+ExecStartPre=/usr/bin/kill -s 55 1
+ExecStopPost=/usr/bin/kill -s 54 1
+ExecStart=
+ExecStart=-/sbin/agetty -n -l /usr/bin/start-installer.sh %I $TERM
+=== file /etc/systemd/system/harvester-boot-commands.service mode 0644 owner ""
+[Unit]
+Description=Harvester: commands of the installer's configuration, on every boot
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target rancherd.service rke2-server.service rke2-agent.service
+ConditionPathExists=/etc/harvester/boot-commands.sh
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh /etc/harvester/boot-commands.sh
+
+[Install]
+WantedBy=sysinit.target
+=== file /etc/systemd/system/multipathd.service mode 0644 owner ""
+[Unit]
+Description=Device-Mapper Multipath Device Controller
+Before=lvm2-activation-early.service
+Before=local-fs-pre.target blk-availability.service shutdown.target
+Wants=systemd-udevd-kernel.socket modprobe@dm_multipath.service
+After=systemd-udevd-kernel.socket modprobe@dm_multipath.service
+After=multipathd.socket systemd-remount-fs.service
+Before=initrd-cleanup.service
+DefaultDependencies=no
+Conflicts=shutdown.target
+Conflicts=initrd-cleanup.service
+ConditionKernelCommandLine=!nompath
+ConditionVirtualization=!container
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/sbin/multipathd -d -s
+ExecReload=/usr/sbin/multipathd reconfigure
+TasksMax=infinity
+LimitRTPRIO=10
+CPUWeight=1000
+
+[Install]
+WantedBy=sysinit.target
+(no newline at end)
+=== file /etc/systemd/system/var-lib-harvester-defaultdisk.mount mode 0644 owner ""
+[Unit]
+Description=Harvester: Longhorn's default disk
+Before=local-fs.target
+
+[Mount]
+What=/dev/disk/by-label/HARV_LH_DEFAULT
+Where=/var/lib/harvester/defaultdisk
+Type=ext4
+Options=defaults
+
+[Install]
+RequiredBy=local-fs.target
+=== file /etc/systemd/timesyncd.conf.d/90-harvester.conf mode 0644 owner ""
+[Time]
+NTP=0.pool.ntp.example 1.pool.ntp.example
+=== file /oem/90_custom.yaml mode 0600 owner ""
+(the installer's configuration as YAML, non-empty)
+=== file /oem/harvester.config mode 0600 owner ""
+(the installer's configuration as YAML, non-empty)
+=== file /root/.ssh/authorized_keys mode 0600 owner ""
+ssh-ed25519 AAAAC3Nza-test key@example
+=== file /usr/local/.state/etc-rancher.bind/installer/env mode 0644 owner ""
+HARVESTER_DASHBOARD=true
+KUBECONFIG=/etc/rancher/rke2/rke2.yaml
+PATH=/var/lib/rancher/rke2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+=== file /usr/local/.state/etc-rancher.bind/rancherd/config.yaml mode 0600 owner ""
+server: https://cluster-vip.example:443
+role: agent
+nodeName: node-2
+token: "join-token"
+kubernetesVersion: v1.36.3+rke2r1
+rancherVersion: v2.15.0
+rancherInstallerImage: rancher/system-agent-installer-rancher:v2.15.0
+labels:
+ - harvesterhci.io/managed=true
+extraConfig:
+  disable:
+  - rke2-snapshot-controller
+  - rke2-snapshot-controller-crd
+  - rke2-snapshot-validation-webhook
+=== file /usr/local/.state/etc-rancher.bind/rke2/config.yaml.d/90-harvester-agent.yaml mode 0600 owner ""
+kubelet-arg:
+- "max-pods=200"
+(no newline at end)
+=== file /usr/local/.state/etc-rancher.bind/rke2/config.yaml.d/91-harvester-cdi.yaml mode 0600 owner ""
+# handle the permission issue of Longhorn for CDI
+"nonroot-devices": true
+(no newline at end)
+=== file /usr/local/.state/etc-rancher.bind/rke2/config.yaml.d/92-harvester-kube-audit-policy.yaml mode 0600 owner ""
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages:
+  - "ResponseStarted"
+  - "ResponseComplete"
+rules:
+  # Any include/exclude rules are added here
+
+  # A catch-all rule to log all other (create/delete/patch) requests at the Metadata level
+  - level: Metadata
+    verbs: ["create", "delete", "patch"]
+    omitStages:
+      - "ResponseStarted"
+      - "ResponseComplete"
+=== file /usr/local/.state/etc-rancher.bind/rke2/config.yaml.d/99-traefik.yaml mode 0600 owner ""
+ingress-controller: traefik
+(no newline at end)
+=== file /usr/local/.state/etc-rancher.bind/rke2/config.yaml.d/99-z00-harvester-reserved-resources.yaml mode 0600 owner ""
+(kubelet reservations computed from the CPU count; not compared)
+=== hook
+#!/bin/sh
+# Written by harvester-installer: Harvester's part of an Elemental 3 install. elemental3ctl runs it inside the new
+# system, after the overlay tree is in place and before the system is booted.
+set -eu
+
+# Persistent binds from COS_PERSISTENT, the same lines "elemental3ctl migrate" writes on a migrated node
+mkdir -p '/usr/local/.state/etc-rancher.bind' '/etc/rancher'
+grep -qxF '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-rancher.bind /etc/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/etc-cni.bind' '/etc/cni'
+grep -qxF '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-cni.bind /etc/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/etc-iscsi.bind' '/etc/iscsi'
+grep -qxF '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-iscsi.bind /etc/iscsi none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/etc-nvme.bind' '/etc/nvme'
+grep -qxF '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/etc-nvme.bind /etc/nvme none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/opt.bind' '/opt'
+grep -qxF '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/opt.bind /opt none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/var-lib-rancher.bind' '/var/lib/rancher'
+grep -qxF '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/var-lib-kubelet.bind' '/var/lib/kubelet'
+grep -qxF '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-kubelet.bind /var/lib/kubelet none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/var-lib-cni.bind' '/var/lib/cni'
+grep -qxF '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-cni.bind /var/lib/cni none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/var-lib-longhorn.bind' '/var/lib/longhorn'
+grep -qxF '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-longhorn.bind /var/lib/longhorn none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+mkdir -p '/usr/local/.state/var-lib-third-party.bind' '/var/lib/third-party'
+grep -qxF '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' /etc/fstab || echo '/usr/local/.state/var-lib-third-party.bind /var/lib/third-party none bind,x-systemd.requires-mounts-for=/usr/local 0 0' >> /etc/fstab
+
+# The password the installer asked for, for root (the image has no rancher user)
+echo 'root:$6$salt$hash' | chpasswd -e
+
+# Units the installer's configuration enables
+systemctl enable 'systemd-timesyncd'
+systemctl enable 'systemd-time-wait-sync'
+systemctl enable 'var-lib-harvester-defaultdisk.mount'
+systemctl enable 'rancherd.service'
+systemctl enable 'harvester-boot-commands.service'
+
+# after-install-chroot commands of the installer's configuration
+mkdir -p /etc/ssh/sshd_config.d
+echo 'PasswordAuthentication no' > /etc/ssh/sshd_config.d/99-disable-password-auth.conf
+echo 'KbdInteractiveAuthentication no' >> /etc/ssh/sshd_config.d/99-disable-password-auth.conf
+echo 'UsePAM no' >> /etc/ssh/sshd_config.d/99-disable-password-auth.conf

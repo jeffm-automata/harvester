@@ -530,6 +530,11 @@ func doInstall(g *gocui.Gui, hvstConfig *config.HarvesterConfig, webhooks Render
 		return err
 	}
 
+	// Elemental 3 installer media install with elemental3ctl (install_elemental3.go)
+	if useElemental3Backend() {
+		return doInstallElemental3(ctx, g, hvstConfig, webhooks)
+	}
+
 	env, elementalConfig, err := generateEnvAndConfig(g, hvstConfig)
 	if err != nil {
 		return err
@@ -560,25 +565,8 @@ func doInstall(g *gocui.Gui, hvstConfig *config.HarvesterConfig, webhooks Render
 		env = append(env, fmt.Sprintf("HARVESTER_ADDITIONAL_KERNEL_ARGUMENTS=%s", hvstConfig.OS.AdditionalKernelArguments))
 	}
 
-	// when WipeAllDisks is enabled then find all non installation disks with COS_ prefixed labels
-	// and add them to a list for wiping
-	if hvstConfig.Install.WipeAllDisks {
-		diskOpts := diskOptionsCache.getWipeDisksOptions(hvstConfig)
-		for _, opt := range diskOpts {
-			hvstConfig.Install.WipeDisksList = append(hvstConfig.Install.WipeDisksList, opt.Value)
-		}
-	}
-
-	// prepare to wipe disks
-	for _, disk := range hvstConfig.Install.WipeDisksList {
-		if _, err := os.Stat(disk); os.IsNotExist(err) {
-			logrus.Warnf("disk %s does not exist, skipping wipe", disk)
-			continue
-		}
-		logrus.Infof("wiping disk %s", disk)
-		if err := executeWipeDisks(ctx, disk); err != nil {
-			return fmt.Errorf("error wiping disk %s: %w", disk, err)
-		}
+	if err := wipeDisksBeforeInstall(ctx, hvstConfig); err != nil {
+		return err
 	}
 
 	elementalConfigDir, elementalConfigFile, err := saveElementalConfig(elementalConfig)
@@ -631,6 +619,31 @@ func doInstall(g *gocui.Gui, hvstConfig *config.HarvesterConfig, webhooks Render
 		return err
 	}
 
+	return nil
+}
+
+// wipeDisksBeforeInstall wipes the disks the configuration lists (all disks with COS_ labels for WipeAllDisks).
+func wipeDisksBeforeInstall(ctx context.Context, hvstConfig *config.HarvesterConfig) error {
+	// when WipeAllDisks is enabled then find all non installation disks with COS_ prefixed labels
+	// and add them to a list for wiping
+	if hvstConfig.Install.WipeAllDisks {
+		diskOpts := diskOptionsCache.getWipeDisksOptions(hvstConfig)
+		for _, opt := range diskOpts {
+			hvstConfig.Install.WipeDisksList = append(hvstConfig.Install.WipeDisksList, opt.Value)
+		}
+	}
+
+	// prepare to wipe disks
+	for _, disk := range hvstConfig.Install.WipeDisksList {
+		if _, err := os.Stat(disk); os.IsNotExist(err) {
+			logrus.Warnf("disk %s does not exist, skipping wipe", disk)
+			continue
+		}
+		logrus.Infof("wiping disk %s", disk)
+		if err := executeWipeDisks(ctx, disk); err != nil {
+			return fmt.Errorf("error wiping disk %s: %w", disk, err)
+		}
+	}
 	return nil
 }
 
