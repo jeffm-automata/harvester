@@ -154,6 +154,11 @@ place_images() {
         mkdir -p "$rancher/rke2/agent/images" "$rancher/agent/images"
         echo "Placing image archives for the first boot..."
         cp "$src"/bundle/harvester/images/*.tar.zst "$rancher/rke2/agent/images/"
+        # RKE2 imports every archive in agent/images at every start (about 20 min for the bundle), unless the file
+        # .cache.json exists there: then it records each imported archive (size, mtime, images) in it and skips
+        # unchanged archives on later starts (k3s pkg/agent/containerd/watcher.go loadCache/syncCache; an empty file
+        # turns it on). Without it, the RKE2 restart of the system agent's first plan re-imports the whole bundle.
+        : > "$rancher/rke2/agent/images/.cache.json"
         if compgen -G "$src/bundle/rancherd/images/*" > /dev/null; then
             cp "$src"/bundle/rancherd/images/* "$rancher/agent/images/"
         fi

@@ -73,6 +73,7 @@ check "1 ensure-sysext unit" grep -q "BindsTo=systemd-sysext.service" "$T/plan/o
 check "1 release file in the overlay's /etc" grep -qx "harvester: v1.9.0" "$T/plan/overlay/etc/harvester-release.yaml"
 check "1 COS_PERSISTENT mounted" grep -qx "mount /dev/vda3 $T/work/persistent" "$T/calls"
 check "1 RKE2 image archives for the first boot" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/harvester-images.tar.zst" ]
+check "1 RKE2 image import cache turned on (empty .cache.json)" bash -c "f='$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/.cache.json'; [ -f \"\$f\" ] && [ ! -s \"\$f\" ]"
 check "1 rancherd image archives" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/agent/images/rancherd-bootstrap-images.tar.zst" ]
 check "1 log saved to /oem/install" [ -f "$T/work/oem/install/install.log" ]
 check "1 /oem mounted as subvolume" grep -qx "mount -o subvol=@/oem /dev/vda2 $T/work/oem" "$T/calls"
@@ -138,6 +139,7 @@ rm -rf "$T/iso/bundle"
 run; rc=$?
 check "6 exits 0 without a bundle" [ "$rc" = 0 ]
 check "6 warns" grep -q "no image archives" "$T/out"
+check "6 no image import cache without archives" [ ! -e "$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/.cache.json" ]
 cleanup_t
 
 # 7. no system extension on the ISO: refuse before installing
