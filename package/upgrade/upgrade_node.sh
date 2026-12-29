@@ -32,6 +32,40 @@ stop_node_upgrade()
   exit 1
 }
 
+# node_job_cause HEAD REASONS TAIL
+# Prints the one-line CAUSE for stop_node_upgrade: HEAD, REASONS, TAIL. The controller copies at most
+# NODE_JOB_CAUSE_MAX (1024) bytes of the termination message into the node's upgrade status and the Upgrade's
+# message, and cuts the end. So the line keeps the reasons right after HEAD, and when it would be longer it shortens
+# the REASONS (ending them with " ...", never inside a UTF-8 character) so that TAIL, what happens next and what the
+# operator does, is kept too. The reasons keep at least NODE_JOB_CAUSE_MIN_REASONS bytes; with a longer HEAD and TAIL
+# the controller cuts the TAIL. Line breaks in REASONS become "; ".
+NODE_JOB_CAUSE_MAX=1024
+NODE_JOB_CAUSE_MIN_REASONS=300
+node_job_cause()
+{
+  local LC_ALL=C
+  local head="$1" reasons="$2" tail="$3" room i b want
+  reasons="${reasons//$'\r'/}"
+  reasons="${reasons//$'\n'/; }"
+  room=$((NODE_JOB_CAUSE_MAX - ${#head} - ${#tail}))
+  [ "$room" -ge "$NODE_JOB_CAUSE_MIN_REASONS" ] || room=$NODE_JOB_CAUSE_MIN_REASONS
+  if [ "${#reasons}" -gt "$room" ]; then
+    reasons="${reasons:0:room-4}"
+    # no half UTF-8 character at the end: find the last byte that starts a character (not 10xxxxxx) among the last
+    # four, and drop the character from there when the cut left fewer bytes than its lead byte announces
+    for ((i = ${#reasons} - 1; i >= 0 && i >= ${#reasons} - 4; i--)); do
+      printf -v b '%d' "'${reasons:i:1}"
+      [ "$b" -ge 128 ] && [ "$b" -lt 192 ] && continue
+      want=1
+      if [ "$b" -ge 240 ]; then want=4; elif [ "$b" -ge 224 ]; then want=3; elif [ "$b" -ge 192 ]; then want=2; fi
+      [ $((${#reasons} - i)) -lt "$want" ] && reasons="${reasons:0:i}"
+      break
+    done
+    reasons="$reasons ..."
+  fi
+  printf '%s%s%s' "$head" "$reasons" "$tail"
+}
+
 cleanup_incomplete_state_file() {
   STATE_FILE=${STATE_DIR}/state.yaml
 
@@ -789,13 +823,14 @@ e3_migrate_stop()
 {
   # The cause line for stop_node_upgrade during a migration that stopped (rolled back, or a state the job cannot go
   # on from): what happened, the node, what the Job does, what the operator does next.
-  printf '%s | node %s | %s; see "elemental3ctl migrate status --config %s" on the node; for a new attempt run "elemental3ctl migrate clear" there once the migration is rolled back, then start a new Upgrade' \
-    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)" "$E3_MIGRATE_CONFIG"
+  node_job_cause "" "$1" "$(printf ' | node %s | %s; see "elemental3ctl migrate status --config %s" on the node; for a new attempt run "elemental3ctl migrate clear" there once the migration is rolled back, then start a new Upgrade' \
+    "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)" "$E3_MIGRATE_CONFIG")"
 }
 
 # e3_migrate_refused <reasons>: the cause line for stop_node_upgrade when the migration check refused the node. A
 # refusal changes nothing on the node and records no migration phase, so there is nothing to clear: once the cause is
-# removed, the next check passes. The reasons come first (the controller cuts the message at 1024 bytes).
+# removed, the next check passes. The reasons come first; node_job_cause keeps the line within the 1024 bytes the
+# controller shows.
 e3_migrate_refused()
 {
   local next
@@ -804,8 +839,8 @@ e3_migrate_refused()
   else
     next="the Job checks again in a new pod after its back-off, until its backoff limit: remove the cause on the node and the next check passes and this node's upgrade goes on in this Upgrade; if the limit is reached first, the Job fails, the node is marked Failed and the Upgrade ends Failed: then remove the cause and start a new Upgrade"
   fi
-  printf 'the migration check refused this node: %s | node %s | nothing was changed on the node (it runs Elemental 1 as before) and no "migrate clear" is needed | %s; "elemental3ctl migrate status --config %s" on the node shows the refusal' \
-    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$next" "$E3_MIGRATE_CONFIG"
+  node_job_cause "the migration check refused this node: " "$1" "$(printf ' | node %s | nothing was changed on the node (it runs Elemental 1 as before) and no "migrate clear" is needed | %s; "elemental3ctl migrate status --config %s" on the node shows the refusal' \
+    "$HARVESTER_UPGRADE_NODE_NAME" "$next" "$E3_MIGRATE_CONFIG")"
 }
 
 # e3m_fetch_extension: download the host extension HERE (the release's URL names the upgrade repo's Service, which the
@@ -942,8 +977,8 @@ e3_status_field() { printf '%s' "$1" | yq -p=json ".$2 // \"\""; }
 e3_tool_stop()
 {
   # The cause line for stop_node_upgrade: what happened, the node, and what the operator does next.
-  printf '%s | node %s | %s; see "elemental3ctl boot status" on the node, then start a new Upgrade' \
-    "$(printf '%s' "$1" | cut -c1-600)" "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)"
+  node_job_cause "" "$1" "$(printf ' | node %s | %s; see "elemental3ctl boot status" on the node, then start a new Upgrade' \
+    "$HARVESTER_UPGRADE_NODE_NAME" "$(e3_job_after_stop)")"
 }
 
 e3_after_confirm()
@@ -1334,7 +1369,7 @@ command_migrate_check()
     echo "migrate-check: elemental3ctl migrate check exited $rc without a verdict"
     exit 1
   fi
-  stop_node_upgrade "node $HARVESTER_UPGRADE_NODE_NAME cannot be migrated to Elemental 3: $fails | nothing was changed on any node; fix the node, then start a new Upgrade"
+  stop_node_upgrade "$(node_job_cause "node $HARVESTER_UPGRADE_NODE_NAME cannot be migrated to Elemental 3: " "$fails" " | nothing was changed on any node; fix the node, then start a new Upgrade")"
 }
 
 command_single_node_upgrade() {
