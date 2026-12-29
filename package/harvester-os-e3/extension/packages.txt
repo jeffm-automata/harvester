@@ -3,3 +3,7 @@
 open-iscsi
 # Longhorn RWX volumes and NFS backup targets (mount.nfs, rpc.statd):
 nfs-client
+# Rancher's system-agent installer checks the cluster CA with the openssl command (install.sh); without it a
+# node never registers as a Rancher machine (the base OS has only libopenssl3). openssl-3 must match the base's
+# libopenssl3 (the build refuses to change base packages): needs a base OS with the repository's libopenssl3.
+openssl-3
