@@ -110,6 +110,13 @@ ExecStart=/usr/bin/systemctl restart --no-block sockets.target timers.target mul
 WantedBy=sysinit.target
 UNIT
     ln -sf ../ensure-sysext.service "$o/etc/systemd/system/sysinit.target.wants/ensure-sysext.service"
+    # the release this node was installed from: Harvester's upgrade reads it (lib.sh detect_node_current_harvester_version)
+    if [ -f "$ISOMNT/harvester-release.yaml" ]; then
+        cp "$ISOMNT/harvester-release.yaml" "$o/etc/harvester-release.yaml"
+        chmod 644 "$o/etc/harvester-release.yaml"
+    else
+        echo "WARNING: $ISOMNT/harvester-release.yaml is missing: Harvester's upgrade will not know this node's version"
+    fi
 }
 
 format_data_disk() {

@@ -19,6 +19,7 @@ setup() {
     echo img > "$T/iso/bundle/rancherd/images/rancherd-bootstrap-images.tar.zst"
     echo '[connection]' > "$T/nm/bridge-mgmt.nmconnection"
     mkdir -p "$T/iso/extensions"; echo ext > "$T/iso/extensions/harvester-host.raw"
+    echo "harvester: v1.9.0" > "$T/iso/harvester-release.yaml"
     echo 'log line' > "$T/install.log"
     for c in blkdeactivate lvmconfig tune2fs udevadm mkfs.ext4 umount losetup curl blkid; do
         printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$c" "$T" > "$T/bin/$c"; chmod +x "$T/bin/$c"
@@ -69,6 +70,7 @@ check "1 profile mode 600" [ "$(stat -c %a "$T/plan/overlay/etc/NetworkManager/s
 check "1 host extension in the overlay" [ -f "$T/plan/overlay/var/lib/extensions/harvester-host.raw" ]
 check "1 ensure-sysext enabled in the overlay" [ -L "$T/plan/overlay/etc/systemd/system/sysinit.target.wants/ensure-sysext.service" ]
 check "1 ensure-sysext unit" grep -q "BindsTo=systemd-sysext.service" "$T/plan/overlay/etc/systemd/system/ensure-sysext.service"
+check "1 release file in the overlay's /etc" grep -qx "harvester: v1.9.0" "$T/plan/overlay/etc/harvester-release.yaml"
 check "1 COS_PERSISTENT mounted" grep -qx "mount /dev/vda3 $T/work/persistent" "$T/calls"
 check "1 RKE2 image archives for the first boot" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/rke2/agent/images/harvester-images.tar.zst" ]
 check "1 rancherd image archives" [ -f "$T/work/persistent/.state/var-lib-rancher.bind/agent/images/rancherd-bootstrap-images.tar.zst" ]
