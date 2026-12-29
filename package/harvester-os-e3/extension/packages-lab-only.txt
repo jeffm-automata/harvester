@@ -1,0 +1,3 @@
+# LAB-ONLY packages (owner decision 2026-11-13): not in the SLES 16.1 package set reachable without a subscription.
+# Taken from LAB_ONLY_REPO_URL (openSUSE Leap 16.1, community). A product build must leave this file empty.
+yq

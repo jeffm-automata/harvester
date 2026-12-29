@@ -1,0 +1,5 @@
+# Packages requested for the harvester-host extension; zypper adds what they require and the base lacks (T6.5).
+# Longhorn v1 data path (iscsiadm, iscsid):
+open-iscsi
+# Longhorn RWX volumes and NFS backup targets (mount.nfs, rpc.statd):
+nfs-client

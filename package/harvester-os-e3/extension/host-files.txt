@@ -1,0 +1,11 @@
+# Files of the harvester/harvester tree in the harvester-host extension: <path in the checkout> <path in the extension> <mode>
+# RKE2 unit drop-ins run these (T6.5):
+package/harvester-os/files/usr/sbin/harv-update-rke2-server-url usr/sbin/harv-update-rke2-server-url 0755
+package/harvester-os/files/usr/sbin/rke2-kill-containers.sh usr/sbin/rke2-kill-containers.sh 0755
+package/harvester-os/files/usr/sbin/harv-restart-services usr/sbin/harv-restart-services 0755
+# the installer (live system) and the console (installed node):
+package/harvester-os/files/usr/bin/start-installer.sh usr/bin/start-installer.sh 0755
+package/harvester-os/files/usr/sbin/cos-installer-shutdown usr/sbin/cos-installer-shutdown 0755
+package/harvester-os-e3/files/usr/sbin/harv-install-e3 usr/sbin/harv-install-e3 0755
+# rancherd's defaults (Rancher values) of Harvester's OS image:
+package/harvester-os/files/usr/share/rancher/rancherd/config.yaml.d/50-defaults.yaml usr/share/rancher/rancherd/config.yaml.d/50-defaults.yaml 0644

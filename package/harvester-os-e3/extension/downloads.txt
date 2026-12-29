@@ -1,0 +1,4 @@
+# Binaries without a package, fetched by URL and checked: <url> <sha256> <path in the extension> <mode>
+# @ARCH@ is replaced by amd64 or arm64. A line whose sha256 is "-" makes stage-tree.sh refuse: fill it in first.
+# rancherd: the version Harvester's v1.9 OS image (rancher/harvester-os:v1.9-20260915) carries; read it from that image.
+https://github.com/harvester/rancherd/releases/download/@RANCHERD_VERSION@/rancherd-@ARCH@ - usr/bin/rancherd 0755

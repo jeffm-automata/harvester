@@ -1,0 +1,19 @@
+# Part of the harvester-host extension (no change from the T6.5 lab file except this line).
+# Part of the harvester-host systemd extension (T6.5).
+# systemd-sysusers may run before systemd-sysext has merged the extension, so the system users of the
+# packages in it (rpc, statd) would be missing on a first boot. Create them, then the state directories
+# those users own. Idempotent.
+[Unit]
+Description=Create system users and state directories of the harvester-host extension
+ConditionPathExists=/usr/lib/extension-release.d/extension-release.harvester-host
+After=systemd-sysext.service systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=rpcbind.service rpc-statd.service iscsid.service nfs-client.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-sysusers
+ExecStart=-/usr/bin/systemd-tmpfiles --create --exclude-prefix=/dev
+
+[Install]
+WantedBy=multi-user.target
