@@ -139,7 +139,14 @@ func TestElemental3Plan_JoinSharedDisk(t *testing.T) {
 	// sshd is enabled (the Elemental 3 base OS ships it disabled), root with keys only as on a migrated node
 	assert.Contains(t, string(p.Hook), "enable_unit 'sshd.service'")
 	assert.Equal(t, "PermitRootLogin prohibit-password\n", string(paths["/etc/ssh/sshd_config.d/10-harvester.conf"].Content))
-	assert.Contains(t, string(p.Hook), "enable_unit 'systemd-timesyncd'")
+	// time: chrony, the base OS's NTP service, with the configuration's servers; no timesyncd units, whose
+	// systemd-time-wait-sync would block rancherd for ever (chronyd stops systemd-timesyncd)
+	assert.Contains(t, string(p.Hook), "enable_unit 'chronyd.service'")
+	assert.Contains(t, string(p.Hook), "enable_unit 'chrony-wait.service'")
+	assert.NotContains(t, string(p.Hook), "timesyncd")
+	assert.NotContains(t, string(p.Hook), "time-wait-sync")
+	assert.NotContains(t, paths, "/etc/systemd/timesyncd.conf.d/90-harvester.conf")
+	assert.Contains(t, string(paths["/etc/chrony.d/90-harvester.conf"].Content), "\nserver ")
 	assert.Contains(t, string(p.Hook), "| chpasswd ${R:+-R \"$R\"} -e\n")
 	assert.Contains(t, string(p.Hook), "PasswordAuthentication no")
 }
@@ -329,7 +336,7 @@ func TestElemental3HookRuns(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "etc/systemd/system"), 0755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "usr/lib/systemd/system"), 0755))
 	require.NoError(t, os.WriteFile(filepath.Join(root, "etc/fstab"), []byte("LABEL=SYSTEM / btrfs ro 0 0\n"), 0644))
-	for _, u := range []string{"systemd-timesyncd.service", "systemd-time-wait-sync.service"} {
+	for _, u := range []string{"chronyd.service", "chrony-wait.service"} {
 		require.NoError(t, os.WriteFile(filepath.Join(root, "usr/lib/systemd/system", u), nil, 0644))
 	}
 	for _, u := range []string{"var-lib-harvester-defaultdisk.mount", "harvester-boot-commands.service"} {
@@ -358,7 +365,8 @@ func TestElemental3HookRuns(t *testing.T) {
 	assert.Contains(t, string(fstab), "/usr/local/.state/var-lib-rancher.bind /var/lib/rancher none bind,x-systemd.requires-mounts-for=/usr/local 0 0\n")
 	calls, err := os.ReadFile(filepath.Join(root, "calls"))
 	require.NoError(t, err)
-	assert.Contains(t, string(calls), "systemctl --root="+root+" enable systemd-timesyncd.service\n")
+	assert.Contains(t, string(calls), "systemctl --root="+root+" enable chronyd.service\n")
+	assert.Contains(t, string(calls), "systemctl --root="+root+" enable chrony-wait.service\n")
 	assert.Contains(t, string(calls), "systemctl --root="+root+" enable var-lib-harvester-defaultdisk.mount\n")
 	assert.NotContains(t, string(calls), "rancherd")
 	link, err := os.Readlink(filepath.Join(root, "etc/systemd/system/multi-user.target.wants/rancherd.service"))

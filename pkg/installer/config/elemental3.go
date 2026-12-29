@@ -460,6 +460,9 @@ func (t *elemental3Translation) stage(name string, st yipSchema.Stage) error {
 		t.environment[k] = v
 	}
 	for k, v := range st.TimeSyncd {
+		if k != "NTP" {
+			return fmt.Errorf("timesyncd setting %q is not translated (the Elemental 3 OS keeps time with chrony)", k)
+		}
 		t.timesyncd[k] = v
 	}
 	for user, keys := range st.SSHKeys {
@@ -483,7 +486,9 @@ func (t *elemental3Translation) stage(name string, st yipSchema.Stage) error {
 		}
 		t.password = u.PasswordHash
 	}
-	t.enable = append(t.enable, st.Systemctl.Enable...)
+	for _, u := range st.Systemctl.Enable {
+		t.enable = append(t.enable, elemental3Unit(u))
+	}
 	t.disable = append(t.disable, st.Systemctl.Disable...)
 	t.mask = append(t.mask, st.Systemctl.Mask...)
 
@@ -530,12 +535,14 @@ func (t *elemental3Translation) result() ([]Elemental3File, []string) {
 		t.file("/etc/environment", []byte(b.String()), 0644, "")
 	}
 	if len(t.timesyncd) > 0 {
+		// The Elemental 3 base OS keeps time with chrony (chronyd.service conflicts with systemd-timesyncd): the
+		// NTP servers of Harvester's timesyncd stage become chrony sources.
 		var b strings.Builder
-		b.WriteString("[Time]\n")
-		for _, k := range sortedKeys(t.timesyncd) {
-			fmt.Fprintf(&b, "%s=%s\n", k, t.timesyncd[k])
+		b.WriteString("# Written by harvester-installer: the NTP servers of the installer's configuration\n")
+		for _, srv := range strings.Fields(t.timesyncd["NTP"]) {
+			fmt.Fprintf(&b, "server %s iburst\n", srv)
 		}
-		t.file("/etc/systemd/timesyncd.conf.d/90-harvester.conf", []byte(b.String()), 0644, "")
+		t.file(elemental3ChronySources, []byte(b.String()), 0644, "")
 	}
 	if len(t.keys) > 0 {
 		t.file("/root/.ssh/authorized_keys", []byte(strings.Join(t.keys, "\n")+"\n"), 0600, "")
@@ -729,6 +736,24 @@ func WriteElemental3Plan(dir string, p *Elemental3Plan) error {
 		}
 	}
 	return nil
+}
+
+// elemental3ChronySources holds the NTP servers of the installer's configuration as chrony sources
+// (/usr/etc/chrony.conf of the base OS reads confdir /etc/chrony.d).
+const elemental3ChronySources = "/etc/chrony.d/90-harvester.conf"
+
+// elemental3Unit maps a unit Harvester's Elemental 1 stages enable to the Elemental 3 base OS's unit: time is kept by
+// chrony there, and systemd-time-wait-sync would wait for systemd-timesyncd, which chronyd stops, for ever (rancherd
+// starts after time-sync.target). chrony-wait.service orders time-sync.target after chrony's first synchronisation
+// and gives up after its own timeout.
+func elemental3Unit(u string) string {
+	switch strings.TrimSuffix(u, ".service") {
+	case ntpdService:
+		return "chronyd.service"
+	case timeWaitSyncService:
+		return "chrony-wait.service"
+	}
+	return u
 }
 
 const elemental3ConsoleEnv = `HARVESTER_DASHBOARD=true

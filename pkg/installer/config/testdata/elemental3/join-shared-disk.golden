@@ -78,6 +78,10 @@ sourceOS:
 /usr/local/.state/var-lib-rancher.bind
 /usr/local/.state/var-lib-third-party.bind
 /var/lib/harvester/defaultdisk
+=== file /etc/chrony.d/90-harvester.conf mode 0644 owner ""
+# Written by harvester-installer: the NTP servers of the installer's configuration
+server 0.pool.ntp.example iburst
+server 1.pool.ntp.example iburst
 === file /etc/environment mode 0644 owner ""
 http_proxy="http://proxy.example:3128"
 === file /etc/harvester/boot-commands.sh mode 0700 owner ""
@@ -171,9 +175,6 @@ Options=defaults
 
 [Install]
 RequiredBy=local-fs.target
-=== file /etc/systemd/timesyncd.conf.d/90-harvester.conf mode 0644 owner ""
-[Time]
-NTP=0.pool.ntp.example 1.pool.ntp.example
 === file /oem/90_custom.yaml mode 0600 owner ""
 (the installer's configuration as YAML, non-empty)
 === file /oem/harvester.config mode 0600 owner ""
@@ -274,8 +275,8 @@ enable_unit() {
         ln -sf "/usr/lib/systemd/system/$u" "$R/etc/systemd/system/multi-user.target.wants/$u"
     fi
 }
-enable_unit 'systemd-timesyncd'
-enable_unit 'systemd-time-wait-sync'
+enable_unit 'chronyd.service'
+enable_unit 'chrony-wait.service'
 enable_unit 'var-lib-harvester-defaultdisk.mount'
 enable_unit 'rancherd.service'
 enable_unit 'sshd.service'
