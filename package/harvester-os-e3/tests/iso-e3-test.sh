@@ -34,6 +34,16 @@ check "L1 not on the serial console" [ ! -e "$T/root/etc/systemd/system/serial-g
 check "L1 Elemental 3 backend selected" grep -qx "HARVESTER_INSTALL_BACKEND=elemental3" "$T/root/etc/rancher/installer/env"
 check "L1 extensions of the ISO linked" [ "$(readlink "$T/root/run/extensions")" = /run/initramfs/live/extensions ]
 check "L1 units reloaded" grep -qx "systemctl daemon-reload" "$T/calls"
+check "L1 media without a tool: the OS's elemental3ctl" sh -c "! grep -q ^E3CTL= \"\$1\"" _ "$T/root/etc/rancher/installer/env"
+cleanup_t
+
+# L6: the ISO carries the tool that built it: the installer installs with it
+newdir; live_root "tty1"
+mkdir -p "$T/root/run/initramfs/live"; printf '#!/bin/sh\n' > "$T/root/run/initramfs/live/elemental3ctl"
+chmod 755 "$T/root/run/initramfs/live/elemental3ctl"
+live; rc=$?
+check "L6 exits 0" [ "$rc" = 0 ]
+check "L6 installer uses the ISO's elemental3ctl" grep -qx "E3CTL=/run/initramfs/live/elemental3ctl" "$T/root/etc/rancher/installer/env"
 cleanup_t
 
 # L2: serial console only
@@ -93,6 +103,8 @@ check "P1 build-installer call" grep -qxF "elemental3ctl --debug build-installer
 check "P1 extension staged under /extensions" [ -f "$T/out/iso-stage/extensions/harvester-host.raw" ]
 check "P1 bundle staged" [ -f "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst" ]
 check "P1 release file staged" [ -f "$T/out/iso-stage/harvester-release.yaml" ]
+check "P1 building tool staged as /elemental3ctl" cmp -s "$T/bin/elemental3ctl" "$T/out/iso-stage/elemental3ctl"
+check "P1 staged tool executable" [ -x "$T/out/iso-stage/elemental3ctl" ]
 check "P1 checksum written" [ -f "$T/out/harvester-e3-test.iso.sha256" ]
 pkg; rc=$?
 check "P1 a second build reuses its stage directory" [ "$rc" = 0 ]

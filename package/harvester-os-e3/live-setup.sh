@@ -27,6 +27,11 @@ HARVESTER_DASHBOARD=false
 HARVESTER_INSTALL_BACKEND=elemental3
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 EOF
+# harv-install-e3 installs with the elemental3ctl the ISO carries (the tool that built it, package-harvester-iso-e3),
+# not the OS image's own /usr/bin/elemental3ctl; media without one keep the OS's tool
+if [ -x "$ROOT$LIVE/elemental3ctl" ]; then
+    echo "E3CTL=$LIVE/elemental3ctl" >> "$ROOT/etc/rancher/installer/env"
+fi
 
 drop_in() { # <unit directory>
     mkdir -p "$1"

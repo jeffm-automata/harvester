@@ -11,7 +11,9 @@
 #                      image lists, rancherd images, the cluster repository image)
 #   RELEASE_FILE       harvester-release.yaml of the release
 #   OUTPUT_DIR, ISO_NAME
-#   E3CTL              elemental3ctl (default: elemental3ctl in PATH)
+#   E3CTL              elemental3ctl (default: elemental3ctl in PATH); it builds the ISO, and the ISO carries it as
+#                      /elemental3ctl, with which the live system installs (live-setup.sh): the install uses the
+#                      release's pinned tool, not the OS image's own elemental3ctl
 #   STAGE_DIR          where the ISO's extra content is staged (default: $OUTPUT_DIR/iso-stage)
 # The ISO keeps Harvester's layout for what harv-install-e3 reads: /bundle and /harvester-release.yaml; the
 # extension is in /extensions, where Elemental 3 installer media load extensions from.
@@ -47,13 +49,16 @@ command -v "$E3CTL" > /dev/null || die "$E3CTL not found"
 # stage only what this script owns; never remove a directory it did not make
 if [ -e "$STAGE_DIR" ]; then
     [ -f "$STAGE_DIR/.harvester-iso-stage" ] || die "$STAGE_DIR exists and is not a stage directory of this script"
-    rm -rf -- "${STAGE_DIR:?}/extensions" "${STAGE_DIR:?}/bundle" "${STAGE_DIR:?}/harvester-release.yaml"
+    rm -rf -- "${STAGE_DIR:?}/extensions" "${STAGE_DIR:?}/bundle" "${STAGE_DIR:?}/harvester-release.yaml" \
+        "${STAGE_DIR:?}/elemental3ctl"
 fi
 mkdir -p "$STAGE_DIR/extensions" "$OUTPUT_DIR"
 touch "$STAGE_DIR/.harvester-iso-stage"
 cp "$HOST_EXTENSION" "$STAGE_DIR/extensions/harvester-host.raw"
 cp -R "$BUNDLE_DIR" "$STAGE_DIR/bundle"
 cp "$RELEASE_FILE" "$STAGE_DIR/harvester-release.yaml"
+# the tool that builds the ISO is the one the live system installs with (live-setup.sh points the installer at it)
+install -m 0755 "$(command -v "$E3CTL")" "$STAGE_DIR/elemental3ctl"
 chmod -R a=r,u+w,a+X "$STAGE_DIR/bundle"
 
 "$E3CTL" --debug build-installer --type iso --os-image "$OS_IMAGE" --overlay "dir://$STAGE_DIR" \
