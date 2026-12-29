@@ -325,12 +325,12 @@ func TestJobHandler_syncMigrateCheckJob(t *testing.T) {
 			upgradeFailed:   true,
 		},
 		{
-			name: "passed: the node keeps its state, the message says so",
+			name: "passed: the node keeps its state, the reason says so, no message (the Upgrade page shows every node message as an error)",
 			job: func(u *harvesterv1.Upgrade) *batchv1.Job {
 				return migrateCheckJobFor(u, testNodeName).Completed().Build()
 			},
-			expectedState:   nodeStateImagesPreloaded,
-			expectedMessage: nodeMessageMigrationCheckPassed,
+			expectedState:  nodeStateImagesPreloaded,
+			expectedReason: nodeReasonMigrationCheckPassed,
 		},
 		{
 			name: "running: nothing recorded",

@@ -76,8 +76,11 @@ const (
 	nodeReasonMigrationRefused = "Elemental3MigrationRefused"
 	// nodeReasonMigrationCheckFailed is the node status reason when the migration check job failed without a verdict.
 	nodeReasonMigrationCheckFailed = "Elemental3MigrationCheckFailed"
-	// nodeMessageMigrationCheckPassed is the node status message once the check passed (the state stays as it was).
-	nodeMessageMigrationCheckPassed = "Elemental 3 migration check passed"
+	// nodeReasonMigrationCheckPassed is the node status reason once the check passed. The state stays as it was and
+	// the message stays empty: Harvester's Upgrade page shows every node message in its error style, so a message
+	// would make a passed check look like a failure. Setting the reason changes the Upgrade, which lets the upgrade
+	// controller go on once every node's check job completed.
+	nodeReasonMigrationCheckPassed = "Elemental3MigrationCheckPassed"
 )
 
 // jobHandler syncs upgrade CRD status on upgrade job changes
@@ -346,8 +349,9 @@ func boundNodeJobMessage(message string) string {
 //     failed without a verdict. Failed sets NodesUpgraded to False, so the Upgrade is Failed and cleaned up; at this
 //     point no system service is upgraded and no node is drained. Every refused node is recorded, also after the
 //     first one failed the Upgrade.
-//   - Complete: the node keeps its state; its message says that the check passed. The change of the Upgrade lets the
-//     upgrade controller go on when every node passed.
+//   - Complete: the node keeps its state and gets reason nodeReasonMigrationCheckPassed, without a message (the
+//     Upgrade page shows any node message as an error). The change of the Upgrade lets the upgrade controller go on
+//     when every node passed.
 //
 // Nothing is recorded once system services are being upgraded: the check is over by then.
 func (h *jobHandler) syncMigrateCheckJob(job *batchv1.Job) (*batchv1.Job, error) {
@@ -395,7 +399,7 @@ func (h *jobHandler) syncMigrateCheckJob(job *batchv1.Job) (*batchv1.Job, error)
 			if upgrade.Labels[upgradeStateLabel] != StatePreparingNodes || (ok && current.State == StateFailed) {
 				continue
 			}
-			setNodeUpgradeStatus(toUpdate, nodeName, current.State, "", nodeMessageMigrationCheckPassed)
+			setNodeUpgradeStatus(toUpdate, nodeName, current.State, nodeReasonMigrationCheckPassed, "")
 		}
 	}
 	if !reflect.DeepEqual(upgrade, toUpdate) {
