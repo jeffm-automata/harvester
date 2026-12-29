@@ -1,5 +1,8 @@
-# Elemental 3 OS image: elemental3ctl installs or upgrades a node to this tree (staged on the host by e3m-convert stage-os)
-ARG E3M_OS_IMAGE=registry.suse.com/beta/uc/base-os-kernel-default:16.1-76.43
+# Elemental 3 OS image: elemental3ctl installs or upgrades a node to this tree (staged on the host by e3m-convert stage-os).
+# The same base OS as the harvester-host extension (package/harvester-os-e3/extension/versions.env BASE_OS_IMAGE), which
+# a migrated node gets from the release and a fresh install from the ISO: the extension may only add packages the base
+# lacks, and its openssl-3 needs this base's libopenssl3 (package/upgrade/tests/base-os-test.sh checks that both agree).
+ARG E3M_OS_IMAGE=registry.suse.com/beta/uc/base-os-kernel-default:16.1-79.91
 FROM registry.opensuse.org/isv/rancher/harvester/os/v1.9/main/baseos:v1.9 as baseos
 FROM ${E3M_OS_IMAGE} as e3os
 FROM registry.suse.com/bci/bci-base:16.0
