@@ -35,7 +35,7 @@ run() {
 printf 'harvester: v1.9.0\nos: SUSE Linux Enterprise Server 16.1 (test)\nelemental3:\n  osImage: example/os:1\n' > "$T/release.yaml"
 A="$T/a"; run "$A" "$T/release.yaml"; rc=$?
 ok "with the release file: succeeds" '[ "$rc" = 0 ]'
-ok "the fix-ups run first, in their order" '[ "$(cut -d" " -f1 "$A/calls" | paste -sd,)" = "carry-units,label-rke2,carry-time,install-durable" ]'
+ok "the fix-ups run first, in their order" '[ "$(cut -d" " -f1 "$A/calls" | paste -sd,)" = "carry-units,label-rke2,tidy-dropins,carry-time,install-durable" ]'
 ok "the release file becomes /etc/harvester-release.yaml of the host, mode 644" \
   'cmp -s "$T/release.yaml" "$A/host/etc/harvester-release.yaml" && [ "$(stat -c %a "$A/host/etc/harvester-release.yaml")" = 644 ]'
 

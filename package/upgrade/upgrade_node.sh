@@ -986,6 +986,8 @@ e3_after_confirm()
   # Harvester's own fix-ups of a converted node, run again on every new snapshot (as after the conversion)
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-units || { echo "e3m: rancher-system-agent could not be enabled; retried"; exit 1; }
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; RKE2 may run as unconfined_service_t after its next start"
+  # a migrated node's carried drop-ins that repeat the harvester-host extension's (each line ran twice)
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" tidy-dropins || echo "e3m: WARN: tidy-dropins failed; some unit drop-ins may repeat the extension's"
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" carry-time || echo "e3m: WARN: carry-time failed; time sync not configured from the old OS's servers"
   # Harvester's record of the release a node runs: Elemental 1's OS image carries /etc/harvester-release.yaml and
   # harv-install-e3 puts the ISO's copy there; a migrated or upgraded Elemental 3 node gets the release this Upgrade

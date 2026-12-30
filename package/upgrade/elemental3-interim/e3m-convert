@@ -11,6 +11,7 @@
 #   upgrade-precheck            Harvester's checks before the tool's upgrade (release OS name, staged tree) [73-76]
 #   carry-units                 repair of nodes an earlier script version converted without the agent's enablement [50]
 #   label-rke2                  RKE2's SELinux label drop-in, before every OS upgrade [59-64]
+#   tidy-dropins                drop-ins in /etc that repeat the harvester-host extension's (after every confirm)
 #   carry-time                  NTP servers from Harvester's yip output, on a converted node [25, 66]
 #   status                      evidence probes for lab runs and support [49, 65, 67-72]
 # and the functions migrate-hook.sh sources (E3M_SOURCE_ONLY=1): the extension reload unit [16], the NTP servers [25],
@@ -59,8 +60,11 @@ usage: e3m-convert <step> [options]
   carry-units               on the new system: enable (and start) the units the old OS had enabled from
                             CARRY_ENABLE_UNITS (rancher-system-agent), copying missing files from the old /etc/systemd
   carry-time                on the new system: apply the NTP servers the old OS used (chrony or timesyncd)
-  label-rke2                on the new system: the drop-in that labels /opt/rke2 before every RKE2 start, and
-                            a restorecon of /opt/rke2 now (RKE2 runs in its domain from its next start)
+  label-rke2                on the new system: the drop-in that labels /opt/rke2 before every RKE2 start (not
+                            when the merged harvester-host extension brings it), and a restorecon of /opt/rke2 now
+                            (RKE2 runs in its domain from its next start)
+  tidy-dropins              on the new system: remove the carried drop-ins of RKE2 and rancher-system-agent in
+                            /etc/systemd/system whose lines a drop-in of the merged harvester-host extension brings
   status                    the tool's migration and boot state, and the evidence probes of the lab runs
 Environment: HOST_DIR, E3M_TOOL, E3_IMAGE, E3M_TOOLROOT, E3M_UPGRADE_TREE (default E3M_TOOLROOT),
   E3M_TARGET_OS (the release's "os"), E3M_UPGRADE_MARGIN_MIB (512)
@@ -290,12 +294,35 @@ ExecStartPre=-/usr/sbin/restorecon -R -i /opt/rke2
 EOF
 }
 
+# C78: the harvester-host extension brings drop-ins for RKE2 and the system agent (/usr/lib/systemd/system/<unit>.d/
+# once it is merged) with the lines a migrated node's carried drop-ins (Elemental 1's override.conf and env.conf, which
+# "elemental3ctl migrate" carries with the units) and the C19 label drop-in add. systemd applies drop-ins of different
+# names one after the other, so each such line ran twice (rke2-server: 6 ExecStartPre instead of 4; L81, L82).
+TIDY_DROPIN_UNITS="rke2-server.service rke2-agent.service rancher-system-agent.service"
+TIDY_DROPIN_NAMES="override.conf env.conf $RKE2_LABEL_DROPIN"   # the carried names and ours; no other file is touched
+# dropin_lines <file>: a drop-in's settings, without comments, blank lines and trailing blanks
+dropin_lines() { sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*[#;]/d' -e '/^$/d' "$1"; }
+# extension_dropin_like <unit> <file>: prints the merged extension's drop-in of <unit> that has the settings of <file>;
+# false if there is none. Only on Elemental 3: on Elemental 1 (the prepare hook) /usr is the old system's.
+extension_dropin_like() {
+  local e want
+  [ "$(host_kind)" = elemental3 ] || return 1
+  want=$(dropin_lines "$2")
+  for e in "$(tp /usr/lib/systemd/system)/$1.d/"*.conf; do
+    [ -f "$e" ] || continue
+    if [ "$(dropin_lines "$e")" = "$want" ]; then echo "$e"; return 0; fi
+  done
+  return 1
+}
+
 # install_rke2_label_dropins <dir with the units>: write the drop-in for each unit of RKE2_LABEL_UNITS whose unit file
-# is in <dir>, unless it is there already with this content. Prints "<unit>:written|present ..." or "no RKE2 unit".
+# is in <dir>, unless it is there already with this content or the merged harvester-host extension brings the same
+# lines (C78). Prints "<unit>:written|present|extension ..." or "no RKE2 unit".
 install_rke2_label_dropins() {
   local dir="$1" u f out=""
   for u in $RKE2_LABEL_UNITS; do
     [ -f "$dir/$u" ] || continue
+    if extension_dropin_like "$u" <(emit_rke2_label_dropin) > /dev/null; then out="$out $u:extension"; continue; fi
     f="$dir/$u.d/$RKE2_LABEL_DROPIN"
     if same_content <(emit_rke2_label_dropin) "$f"; then out="$out $u:present"; continue; fi
     mkdir -p "$dir/$u.d"; emit_rke2_label_dropin > "$f"; chmod 644 "$f"; out="$out $u:written"
@@ -322,6 +349,31 @@ step_label_rke2() {
   info "label-rke2: drop-in $res; /opt/rke2/bin/rke2 $lbl (policy $(policy_type /opt/rke2/bin/rke2)); rke2 runs as $dom"
   if [ "$dom" = unconfined_service_t ]; then info "E3M-LABEL-NOTE: RKE2 was started from a mislabelled binary; it runs as container_runtime_t from its next start (the upgrade's reboot, or a restart of the drained node)"; fi
   return 0
+}
+
+# tidy-dropins (C78), on the new system, after every confirm. Idempotent. Removes a drop-in of TIDY_DROPIN_NAMES in
+# /etc/systemd/system/<unit>.d/ when a drop-in of the merged harvester-host extension for the same unit has the same
+# settings: the unit then runs each line once, as on a node installed with Elemental 3. A drop-in with other settings
+# (an operator's change) stays, and so does every other file. The directory stays, so that carry-units does not copy
+# the old OS's drop-ins again. Nothing changes before the confirm: the trial boot and the fallback are as before.
+step_tidy_dropins() {
+  local etc u n f e removed=""
+  [ "$(host_kind)" = elemental3 ] || die "tidy-dropins runs on the new system; this host is $(host_kind)"
+  etc="$(tp /etc/systemd/system)"
+  for u in $TIDY_DROPIN_UNITS; do
+    for n in $TIDY_DROPIN_NAMES; do
+      f="$etc/$u.d/$n"
+      [ -f "$f" ] || continue
+      e=$(extension_dropin_like "$u" "$f") || continue
+      rm -f "$f"; removed="$removed $u.d/$n (=${e#"$(tp /usr/lib/systemd/system)/"})"
+    done
+  done
+  if [ -n "$removed" ]; then
+    systemctl daemon-reload
+    info "tidy-dropins: removed$removed: the harvester-host extension brings the same lines"
+  else
+    info "tidy-dropins: no drop-in in /etc/systemd/system repeats one of the harvester-host extension's"
+  fi
 }
 
 status_c19() {  # C19
@@ -575,7 +627,7 @@ check_args() {
   local step="$1"; shift
   local bad=0
   case "$step" in
-    status|stage|stage-os|carry-units|carry-time|label-rke2) [ $# = 0 ] || bad=1 ;;
+    status|stage|stage-os|carry-units|carry-time|label-rke2|tidy-dropins) [ $# = 0 ] || bad=1 ;;
     upgrade-precheck) [ $# = 0 ] || { [ $# = 2 ] && [ "$1" = --facts ]; } || bad=1 ;;
     install-durable) [ $# = 3 ] && [ -f "$2" ] || bad=1 ;;
   esac
@@ -588,7 +640,7 @@ main() {
   case "$step" in
     "") usage >&2; exit 2 ;;
     -h|--help|help) usage ;;
-    status|carry-units|carry-time|label-rke2|upgrade-precheck)
+    status|carry-units|carry-time|label-rke2|tidy-dropins|upgrade-precheck)
       check_args "$step" "$@"
       if ! on_host; then stage_self; exec nsenter -t 1 -m -u -i -n -- env HOST_DIR= "$E3M/bin/e3m-convert" "$step" "$@"; fi
       if [ "$(id -u)" != 0 ] && ! { [ "$step" = upgrade-precheck ] && [ "${1:-}" = --facts ]; }; then
@@ -596,7 +648,7 @@ main() {
       fi
       case "$step" in
         status) step_status ;; carry-units) step_carry_units ;; carry-time) step_carry_time ;;
-        label-rke2) step_label_rke2 ;; upgrade-precheck) step_upgrade_precheck "$@" ;;
+        label-rke2) step_label_rke2 ;; tidy-dropins) step_tidy_dropins ;; upgrade-precheck) step_upgrade_precheck "$@" ;;
       esac ;;
     stage|stage-os) check_args "$step" "$@"
       case "$step" in stage) step_stage ;; stage-os) step_stage_os ;; esac ;;
