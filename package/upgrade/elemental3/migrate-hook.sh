@@ -49,8 +49,14 @@ ln -sf ../ensure-sysext.service "$S/sysinit.target.wants/ensure-sysext.service"
 # Harvester's configuration files; /oem is a read-write volume of the new system (migrate.yaml: rwVolumes)
 mkdir -p "$O/oem"
 for f in "$R/oem/harvester.config" "$R"/oem/*.yaml; do [ -f "$f" ] && cp -p "$f" "$O/oem/"; done
+# The files hold the cluster token and the node password: root only, as Harvester's Elemental 3 installer writes
+# them. Elemental 1 leaves 90_custom.yaml readable (even writable) by every user, and /oem is 755 on the new system.
+for f in "$O"/oem/*; do [ -f "$f" ] && chmod 600 "$f"; done
 chmod 700 "$O/oem"
 echo /var/lib/e3m/oem > "$O/etc/e3m/oem-mountpoint"   # where COS_OEM is on the new system (e3m-convert status)
+# COS_OEM stays mounted there with Elemental 1's file modes (the fallback boots from it unchanged): only root may
+# enter its parent directory
+mkdir -p "$O/var/lib/e3m"; chmod 700 "$O/var/lib/e3m"
 
 # the adopted state gets the new system's SELinux labels once, before RKE2 starts
 render_relabel_unit > "$S/e3m-relabel-adopted.service"
