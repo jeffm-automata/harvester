@@ -99,10 +99,14 @@ WantedBy=sysinit.target
 EOF
 }
 
-# render_relabel_unit: 27's e3m-relabel-adopted.service with its TREES and MOUNTPOINTS expanded
+# render_relabel_unit: 27's e3m-relabel-adopted.service with its TREES and MOUNTPOINTS expanded. MOUNTPOINTS are
+# labelled themselves, not their content: through its bind, /opt (and /var/lib/third-party) is Elemental 1's
+# directory /usr/local/.state/opt.bind (var-lib-third-party.bind) on COS_PERSISTENT, which kept no label of this
+# policy (unlabeled_t; L81, L82 checklist E9) (C78). Elemental 1's other bind directories there, which the new system
+# does not mount, stay as they are: they belong to the old system, which stays the fallback until a cleanup.
 render_relabel_unit() {
   local TREES="/opt/rke2 /opt/cni /opt/rancher-system-agent /etc/rancher /etc/cni /etc/iscsi /etc/nvme /var/lib/rancher /var/lib/kubelet /var/lib/cni"
-  local MOUNTPOINTS="/usr/local /usr/local/.state /var/lib/e3m/oem /var/lib/harvester/defaultdisk /var/lib/longhorn"
+  local MOUNTPOINTS="/usr/local /usr/local/.state /var/lib/e3m/oem /var/lib/harvester/defaultdisk /var/lib/longhorn /opt /var/lib/third-party"
 cat <<UNIT
 [Unit]
 Description=T6.5 migration: label adopted state for this SELinux policy (once)
