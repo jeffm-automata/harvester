@@ -57,6 +57,8 @@ const (
 	elemental3BootCommandsScript = "/etc/harvester/boot-commands.sh"
 	elemental3BootCommandsUnit   = "harvester-boot-commands.service"
 	elemental3DataMountUnit      = "var-lib-harvester-defaultdisk.mount"
+	elemental3RelabelUnit        = "harvester-relabel-persistent.service"
+	elemental3RelabelDone        = "/var/lib/harvester/.persistent-relabel-done"
 	elemental3HarvesterConfig    = "/oem/harvester.config"
 	elemental3CustomConfig       = "/oem/90_custom.yaml"
 )
@@ -176,6 +178,11 @@ func NewElemental3Plan(c *HarvesterConfig, cos *yipSchema.YipConfig, opts Elemen
 	// image sets up on every boot (system/oem/91_installer.yaml, setup-installer.sh)
 	t.file("/etc/rancher/installer/env", []byte(elemental3ConsoleEnv), 0644, "")
 	t.file("/etc/systemd/system/getty@tty1.service.d/90-harvester-console.conf", []byte(elemental3ConsoleDropIn), 0644, "")
+	// SELinux: the overlay writes the persistent state below /usr/local/.state, so it is labelled for that path
+	// (usr_t), not for the paths it is mounted at (L82 checklist E9). Label it once by those paths, at the first boot,
+	// before rancherd and RKE2 write into it, as the migration's relabel unit does on a migrated node.
+	t.file("/etc/systemd/system/"+elemental3RelabelUnit, []byte(elemental3RelabelUnitText()), 0644, "")
+	t.enable = append(t.enable, elemental3RelabelUnit)
 	if len(t.bootCommands) > 0 {
 		t.file(elemental3BootCommandsScript, []byte(bootCommandsScript(t.bootCommands)), 0700, "")
 		t.file("/etc/systemd/system/"+elemental3BootCommandsUnit, []byte(elemental3BootCommandsUnitText), 0644, "")
@@ -686,6 +693,30 @@ ExecStart=/bin/sh ` + elemental3BootCommandsScript + `
 [Install]
 WantedBy=sysinit.target
 `
+
+// elemental3RelabelUnitText labels the persistent binds by the paths they are mounted at, once: each bind's tree,
+// the mount points of COS_PERSISTENT and of Longhorn's default disk themselves (as e3m-relabel-adopted.service of the
+// migration, package/upgrade/elemental3-interim/e3m-convert render_relabel_unit).
+func elemental3RelabelUnitText() string {
+	return `[Unit]
+Description=Harvester: label the persistent state by the paths it is mounted at (once)
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target rancherd.service rke2-server.service rke2-agent.service rancher-system-agent.service iscsid.socket iscsid.service
+ConditionPathExists=!` + elemental3RelabelDone + `
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/restorecon -F -i ` + Elemental3PersistentMountPoint + ` ` + Elemental3PersistentStateDir + ` ` + Elemental3DataMountPoint + `
+ExecStart=/usr/sbin/restorecon -R -F -x -i ` + strings.Join(Elemental3PersistentBinds, " ") + `
+ExecStart=/usr/bin/mkdir -p ` + path.Dir(elemental3RelabelDone) + `
+ExecStart=/usr/bin/touch ` + elemental3RelabelDone + `
+
+[Install]
+WantedBy=sysinit.target
+`
+}
 
 const elemental3DataMountUnitText = `[Unit]
 Description=Harvester: Longhorn's default disk

@@ -135,6 +135,24 @@ ExecStart=/bin/sh /etc/harvester/boot-commands.sh
 
 [Install]
 WantedBy=sysinit.target
+=== file /etc/systemd/system/harvester-relabel-persistent.service mode 0644 owner ""
+[Unit]
+Description=Harvester: label the persistent state by the paths it is mounted at (once)
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target rancherd.service rke2-server.service rke2-agent.service rancher-system-agent.service iscsid.socket iscsid.service
+ConditionPathExists=!/var/lib/harvester/.persistent-relabel-done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=-/usr/sbin/restorecon -F -i /usr/local /usr/local/.state /var/lib/harvester/defaultdisk
+ExecStart=/usr/sbin/restorecon -R -F -x -i /etc/rancher /etc/cni /etc/iscsi /etc/nvme /opt /var/lib/rancher /var/lib/kubelet /var/lib/cni /var/lib/longhorn /var/lib/third-party
+ExecStart=/usr/bin/mkdir -p /var/lib/harvester
+ExecStart=/usr/bin/touch /var/lib/harvester/.persistent-relabel-done
+
+[Install]
+WantedBy=sysinit.target
 === file /etc/systemd/system/multipathd.service mode 0644 owner ""
 [Unit]
 Description=Device-Mapper Multipath Device Controller
@@ -280,6 +298,7 @@ enable_unit 'chrony-wait.service'
 enable_unit 'var-lib-harvester-defaultdisk.mount'
 enable_unit 'rancherd.service'
 enable_unit 'sshd.service'
+enable_unit 'harvester-relabel-persistent.service'
 enable_unit 'harvester-boot-commands.service'
 
 # after-install-chroot commands of the installer's configuration (run as they are, inside the new system)

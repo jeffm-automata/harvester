@@ -149,6 +149,15 @@ func TestElemental3Plan_JoinSharedDisk(t *testing.T) {
 	assert.Contains(t, string(paths["/etc/chrony.d/90-harvester.conf"].Content), "\nserver ")
 	assert.Contains(t, string(p.Hook), "| chpasswd ${R:+-R \"$R\"} -e\n")
 	assert.Contains(t, string(p.Hook), "PasswordAuthentication no")
+	// SELinux: the persistent state is labelled once by the paths it is mounted at, before rancherd and RKE2 run
+	relabel := string(paths["/etc/systemd/system/harvester-relabel-persistent.service"].Content)
+	assert.Contains(t, string(p.Hook), "enable_unit 'harvester-relabel-persistent.service'")
+	assert.Contains(t, relabel, "\nExecStart=/usr/sbin/restorecon -R -F -x -i "+strings.Join(Elemental3PersistentBinds, " ")+"\n")
+	assert.Contains(t, relabel, "\nExecStart=-/usr/sbin/restorecon -F -i /usr/local /usr/local/.state /var/lib/harvester/defaultdisk\n")
+	assert.Contains(t, relabel, "\nBefore=sysinit.target rancherd.service rke2-server.service rke2-agent.service rancher-system-agent.service")
+	assert.Contains(t, relabel, "\nConditionPathExists=!/var/lib/harvester/.persistent-relabel-done\n")
+	assert.Contains(t, relabel, "\nWantedBy=sysinit.target\n")
+	assert.NotContains(t, relabel, "/usr/local/.state/", "labelled by the mount paths, not below /usr/local/.state")
 }
 
 func TestElemental3Plan_CreateSeparateDataDisk(t *testing.T) {
