@@ -290,3 +290,62 @@ func TestBoundNodeJobMessage(t *testing.T) {
 	assert.LessOrEqual(t, len(bounded), maxNodeJobMessageLength)
 	assert.Equal(t, strings.Repeat("a", maxNodeJobMessageLength-5)+" ...", bounded)
 }
+
+// TestJobHandler_syncNodeJobOfEarlierUpgrade: a completed single-node-upgrade job of an earlier Upgrade, synced again
+// after a later Upgrade moved the node to a newer OS (L84: the leader moved when the next Upgrade drained a node),
+// changes neither that ended Upgrade nor the node. Before, it set the node's state back to "Waiting Reboot" in the
+// ended Upgrade and put the earlier release's OS as pendingOSImage on the node.
+func TestJobHandler_syncNodeJobOfEarlierUpgrade(t *testing.T) {
+	_, info := testRepoInfo(t, false) // the earlier release's OS: "Harvester test-version"
+	for _, latest := range []bool{false, true} {
+		node := newNodeBuilder(testNodeName).Build()
+		node.Annotations = map[string]string{clusterv1.MachineAnnotation: testMachineName}
+		node.Status.NodeInfo.OSImage = "Harvester newer-version"
+		upgrade := newTestUpgradeBuilder().WithLabel(upgradeStateLabel, StateSucceeded).
+			NodeUpgradeStatus(testNodeName, StateSucceeded, "", "").Build()
+		upgrade.Status.RepoInfo = info
+		upgrade.Status.SingleNode = testNodeName
+		if !latest {
+			delete(upgrade.Labels, harvesterLatestUpgradeLabel)
+		}
+		before := upgrade.DeepCopy()
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      testPlanSecretName,
+				Namespace: rancherPlanSecretNamespace,
+				Labels:    map[string]string{rancherPlanSecretMachineLabel: testMachineName},
+			},
+			Type: rancherPlanSecretType,
+		}
+		clientset := fake.NewSimpleClientset(node, upgrade, secret)
+		handler := &jobHandler{
+			namespace:     harvesterSystemNamespace,
+			upgradeClient: fakeclients.UpgradeClient(clientset.HarvesterhciV1beta1().Upgrades),
+			upgradeCache:  fakeclients.UpgradeCache(clientset.HarvesterhciV1beta1().Upgrades),
+			secretClient:  fakeclients.SecretClient(clientset.CoreV1().Secrets),
+			nodeClient:    fakeclients.NodeClient(clientset.CoreV1().Nodes),
+			nodeCache:     fakeclients.NodeCache(clientset.CoreV1().Nodes),
+		}
+		job := newJobBuilder("test-upgrade-single-node-upgrade-test-node").
+			WithLabel(harvesterUpgradeLabel, testUpgradeName).
+			WithLabel(harvesterUpgradeComponentLabel, nodeComponent).
+			WithLabel(harvesterNodeLabel, testNodeName).
+			WithLabel(upgradeJobTypeLabel, upgradeJobTypeSingleNodeUpgrade).
+			Completed().Build()
+		_, err := handler.OnChanged(job.Name, job)
+		assert.Nil(t, err)
+
+		actualNode, err := handler.nodeCache.Get(testNodeName)
+		assert.Nil(t, err)
+		actual, err := handler.upgradeCache.Get(harvesterSystemNamespace, testUpgradeName)
+		assert.Nil(t, err)
+		if latest {
+			// the latest Upgrade's job still acts as before
+			assert.Equal(t, "Harvester "+testVersion, actualNode.Annotations[harvesterNodePendingOSImage])
+			assert.Equal(t, nodeStateWaitingReboot, actual.Status.NodeStatuses[testNodeName].State)
+			continue
+		}
+		assert.NotContains(t, actualNode.Annotations, harvesterNodePendingOSImage, "earlier Upgrade's job")
+		assert.Equal(t, before, actual, "earlier Upgrade's job")
+	}
+}

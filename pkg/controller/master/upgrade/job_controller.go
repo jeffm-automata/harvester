@@ -155,6 +155,13 @@ func (h *jobHandler) syncNodeJob(job *batchv1.Job) (*batchv1.Job, error) {
 	if err != nil {
 		return job, err
 	}
+	// Only the latest Upgrade's node jobs act. A job of an earlier Upgrade is synced again when the controller
+	// restarts or its leader moves (for example when a later Upgrade drains the node it ran on); a completed
+	// single-node-upgrade job of an earlier release would otherwise rewrite that ended Upgrade and put the earlier
+	// release's OS as harvesterhci.io/pendingOSImage on a node that runs a newer one.
+	if upgrade.Labels[harvesterLatestUpgradeLabel] != "true" {
+		return job, nil
+	}
 
 	repoInfo, err := getCachedRepoInfo(upgrade)
 	if err != nil {
