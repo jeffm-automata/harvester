@@ -28,6 +28,7 @@ const (
 	vmImageControllerName    = "harvester-upgrade-vm-image-controller"
 	secretControllerName     = "harvester-upgrade-secret-controller"
 	nodeControllerName       = "harvester-upgrade-node-controller"
+	failedNodeControllerName = "harvester-upgrade-failed-node-controller"
 )
 
 type handler struct {
@@ -231,6 +232,15 @@ func Register(ctx context.Context, management *config.Management, options config
 		},
 	}
 	nodes.OnChange(ctx, nodeControllerName, nodeHandler.OnChanged)
+
+	failedNodeHandler := &failedNodeHandler{
+		namespace:    options.Namespace,
+		nodeCache:    nodes.Cache(),
+		upgradeCache: upgrades.Cache(),
+		secretClient: secrets,
+	}
+	nodes.OnChange(ctx, failedNodeControllerName, failedNodeHandler.OnChanged)
+	relatedresource.WatchClusterScoped(ctx, "watch-upgrade-failed-node", failedNodesOfUpgrade, nodes, upgrades)
 
 	versionSyncer := newVersionSyncer(ctx, options.Namespace, versions, nodes, namespaces)
 
