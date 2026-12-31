@@ -1,0 +1,29 @@
+# Part of the harvester-host extension. Every Rancher plan for the node runs RKE2's installer
+# (system-agent-installer-rke2 run.sh -> RKE2 install.sh unpack_tarball), which unpacks the RKE2 tarball with
+# "tar xzf" into /opt/rke2: tar unlinks /opt/rke2/bin/rke2 and creates a new file, which takes its directory's
+# type (bin_t), not the policy's (container_runtime_exec_t). install.sh's own relabel (do_restorecon_tar) runs only
+# when "rpm -q rke2-selinux" succeeds, which it does not on this read-only image. The plan runs again at the end of
+# every Harvester Upgrade without restarting RKE2, so 60-selinux-label.conf (a relabel before each RKE2 start) left
+# the file bin_t until the next start.
+#
+# This unit labels RKE2's files as soon as the installer changes /opt/rke2/bin: any create, close after write,
+# rename, delete or attribute change in that directory starts harvester-rke2-label.service. The label belongs to
+# the new file from the moment it is created, so a relabel during the write holds; later events of the same
+# install (close, chmod, utime, install.sh's "sed -i" of rke2-uninstall.sh) start the service again after the
+# write. The service's own relabel is an attribute change and starts it once more; that run finds every label
+# right and changes nothing (restorecon without -F writes only labels that differ), so it ends there.
+#
+# multi-user.target, not paths.target: the extension is merged after the boot transaction is built, and
+# ensure-sysext.service restarts multi-user.target (not paths.target) so systemd starts the extension's units.
+[Unit]
+Description=Label RKE2's files when Rancher's RKE2 installer rewrites them
+ConditionPathExists=/usr/lib/extension-release.d/extension-release.harvester-host
+# /opt is a persistent bind mount: watch the mounted directory, not the one under it.
+RequiresMountsFor=/opt/rke2/bin
+
+[Path]
+PathChanged=/opt/rke2/bin
+Unit=harvester-rke2-label.service
+
+[Install]
+WantedBy=multi-user.target

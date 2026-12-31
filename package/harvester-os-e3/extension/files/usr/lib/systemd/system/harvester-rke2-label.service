@@ -1,0 +1,12 @@
+# Part of the harvester-host extension. Started by harvester-rke2-label.path when Rancher's RKE2 installer
+# rewrites /opt/rke2/bin (see there). The same relabel as 60-selinux-label.conf runs before every RKE2 start:
+# no -F (only types that are not the policy's change, as install.sh's do_restorecon_tar does), "-": a failed
+# relabel is not a failed unit. It never restarts RKE2: a running RKE2 keeps its domain; the file is right for the
+# next start.
+[Unit]
+Description=Label RKE2's files (/opt/rke2) by the SELinux policy
+ConditionPathIsDirectory=/opt/rke2
+
+[Service]
+Type=oneshot
+ExecStart=-/usr/sbin/restorecon -R -i /opt/rke2
