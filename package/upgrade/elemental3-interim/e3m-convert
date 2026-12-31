@@ -13,6 +13,8 @@
 #   label-rke2                  RKE2's SELinux label drop-in, before every OS upgrade [59-64]
 #   tidy-dropins                drop-ins in /etc that repeat the harvester-host extension's (after every confirm)
 #   carry-time                  NTP servers from Harvester's yip output, on a converted node [25, 66]
+#   ext-current, ext-prepare,   the release's harvester-host extension on an OS upgrade, bound to the new snapshot
+#   ext-bind, ext-confirm       so that a fallback runs the previous one (C80)
 #   status                      evidence probes for lab runs and support [49, 65, 67-72]
 # and the functions migrate-hook.sh sources (E3M_SOURCE_ONLY=1): the extension reload unit [16], the NTP servers [25],
 # the relabel unit [32] and the RKE2 drop-in [59, 60].
@@ -65,6 +67,13 @@ usage: e3m-convert <step> [options]
                             (RKE2 runs in its domain from its next start)
   tidy-dropins              on the new system: remove the carried drop-ins of RKE2 and rancher-system-agent in
                             /etc/systemd/system whose lines a drop-in of the merged harvester-host extension brings
+  ext-current               print the sha256 of the harvester-host extension the booted snapshot runs
+  ext-prepare SHA256 [FILE] before "elemental3ctl upgrade --trial": keep the running extension for the running
+                            snapshot and FILE (the release's, sha256 SHA256) for the next one, and the unit that
+                            picks a snapshot's extension at boot; nothing when the snapshot runs SHA256 already
+  ext-bind SNAPSHOT         after the upgrade armed SNAPSHOT for its trial: SNAPSHOT runs the prepared extension
+  ext-confirm               on the confirmed snapshot: its extension becomes /var/lib/extensions/harvester-host.raw;
+                            only the previous snapshot's extension is kept besides
   status                    the tool's migration and boot state, and the evidence probes of the lab runs
 Environment: HOST_DIR, E3M_TOOL, E3_IMAGE, E3M_TOOLROOT, E3M_UPGRADE_TREE (default E3M_TOOLROOT),
   E3M_TARGET_OS (the release's "os"), E3M_UPGRADE_MARGIN_MIB (512)
@@ -214,6 +223,7 @@ step_status() {
     grub2-editenv "$(cat /etc/e3m/oem-mountpoint)/grubenv" list 2>/dev/null | grep -E 'saved_entry|next_entry' || true
     status_c16    # C16
     status_c19    # C19
+    status_c80    # C80
   else
     lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTLABEL 2>/dev/null | grep -E 'COS_|EFI|SYSTEM|HARV' || true
     grub2-editenv /oem/grubenv list 2>/dev/null | grep -E 'saved_entry|next_entry' || true
@@ -386,6 +396,201 @@ status_c19() {  # C19
     if [ -f "$(tp "/etc/systemd/system/$u")" ]; then d="$d $u:$([ -f "$(tp "/etc/systemd/system/$u.d/$RKE2_LABEL_DROPIN")" ] && echo present || echo absent)"; fi
   done
   echo "c19 rke2-label: file=$(file_type "$(tp /opt/rke2/bin/rke2)") policy=$(policy_type /opt/rke2/bin/rke2) domain=$(rke2_domain) dropin=${d# }"
+}
+
+# ==== C80: the harvester-host extension of each snapshot ===============================================================
+# Both a node installed from Harvester's Elemental 3 ISO (harv-install-e3) and a migrated one (migrate-hook.sh) have the
+# extension at /var/lib/extensions/harvester-host.raw. /var is one volume for every snapshot, /etc is snapshotted
+# (each snapshot has its own; the tool's 3-way merge carries a file created in the running /etc into the next one).
+# An OS upgrade must start the new snapshot with the release's extension and leave the previous snapshot, which the
+# trial falls back to, with the one it ran. So:
+#   - ext-prepare (before "upgrade --trial", on the snapshot that will be the fallback) keeps both files in
+#     EXT_STORE (<sha256>.raw), records that the running snapshot runs the current one (snapshot/<N>: its sha256),
+#     and writes a boot unit and its script into the running /etc, from where the merge carries them into the new
+#     snapshot: both snapshots then have them;
+#   - ext-bind (once the tool armed the trial of snapshot M) records snapshot/<M>: the release's sha256;
+#   - at every boot the unit links the booted snapshot's recorded file to /run/extensions/harvester-host.raw;
+#     systemd-sysext takes an image from /run/extensions before one of the same name in /var/lib/extensions, so the
+#     trial runs the new extension and a fallback the previous one; a snapshot without a record runs
+#     /var/lib/extensions as before;
+#   - ext-confirm (on the confirmed new snapshot) makes the release's file /var/lib/extensions/harvester-host.raw and
+#     keeps in EXT_STORE only the previous snapshot's record and file (a boot of it from the menu); older records go.
+# /var/lib/extensions is never written before the confirm. Nothing here runs on the migration path.
+EXT_LIVE=/var/lib/extensions/harvester-host.raw
+EXT_STORE=/var/lib/harvester-host-ext
+EXT_RUN_LINK=/run/extensions/harvester-host.raw
+EXT_UNIT=harvester-host-extension.service
+EXT_SCRIPT=/etc/harvester/host-extension-select.sh
+
+emit_ext_select_script() {
+cat <<'EOF'
+#!/bin/sh
+# e3p C80 (e3m-convert ext-prepare, harvester-host-extension.service): the harvester-host system extension of the
+# booted snapshot. An Upgrade of an Elemental 3 node keeps each snapshot's extension in /var/lib/harvester-host-ext
+# (<sha256>.raw) and records which one a snapshot runs (snapshot/<N>: the sha256). systemd-sysext takes an image in
+# /run/extensions before one of the same name in /var/lib/extensions: the link below makes this boot run its
+# snapshot's extension. A snapshot without a record runs /var/lib/extensions/harvester-host.raw.
+R="${EXT_SELECT_ROOT:-}"
+S="$R/var/lib/harvester-host-ext"
+L="$R/run/extensions/harvester-host.raw"
+rm -f "$L"
+n=$(sed -n 's|.*rootflags=subvol=@/\.snapshots/\([0-9][0-9]*\)/snapshot.*|\1|p' "$R/proc/cmdline")
+if [ -z "$n" ] || [ ! -f "$S/snapshot/$n" ]; then
+  echo "snapshot ${n:-unknown}: no extension record; /var/lib/extensions/harvester-host.raw"
+  exit 0
+fi
+h=$(cat "$S/snapshot/$n")
+case "$h" in
+  "" | *[!0-9a-f]*) echo "snapshot $n: unreadable extension record; /var/lib/extensions/harvester-host.raw"; exit 0 ;;
+esac
+if [ ! -f "$S/$h.raw" ]; then
+  echo "snapshot $n: extension $h is missing; /var/lib/extensions/harvester-host.raw"
+  exit 0
+fi
+mkdir -p "$R/run/extensions"
+ln -s "/var/lib/harvester-host-ext/$h.raw" "$L"
+echo "snapshot $n: harvester-host extension $h"
+EOF
+}
+
+emit_ext_unit() {
+cat <<EOF
+[Unit]
+Description=Harvester: the harvester-host system extension of the booted snapshot
+DefaultDependencies=no
+After=local-fs.target
+Before=systemd-sysext.service ensure-sysext.service sysinit.target
+ConditionPathExists=$EXT_SCRIPT
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh $EXT_SCRIPT
+
+[Install]
+WantedBy=sysinit.target
+EOF
+}
+
+sha_of() { sha256sum < "$1" | cut -d' ' -f1; }
+is_sha() { [[ "$1" =~ ^[0-9a-f]{64}$ ]]; }
+# write_durable <target> <text>: the target holds the text (one line), written as install_durable writes
+write_durable() {
+  local tmp; tmp=$(mktemp)
+  printf '%s\n' "$2" > "$tmp"
+  install_durable 644 "$tmp" "$1"
+  rm -f "$tmp"
+}
+# ext_running: the sha256 of the extension the booted snapshot runs: its record, else /var/lib/extensions
+ext_running() {
+  local n h
+  n=$(booted_snapshot)
+  if [ -n "$n" ] && [ -f "$(tp "$EXT_STORE/snapshot/$n")" ]; then
+    h=$(cat "$(tp "$EXT_STORE/snapshot/$n")")
+    if is_sha "$h" && [ -f "$(tp "$EXT_STORE/$h.raw")" ]; then echo "$h"; return 0; fi
+  fi
+  [ -f "$(tp "$EXT_LIVE")" ] || die "no $EXT_LIVE on this node"
+  sha_of "$(tp "$EXT_LIVE")"
+}
+
+step_ext_current() {
+  [ "$(host_kind)" = elemental3 ] || die "ext-current runs on Elemental 3; this host is $(host_kind)"
+  ext_running
+}
+
+step_ext_prepare() {
+  local want="$1" src="${2:-}" store cur booted etc
+  [ "$(host_kind)" = elemental3 ] || die "ext-prepare runs on Elemental 3; this host is $(host_kind)"
+  is_sha "$want" || die "ext-prepare: '$want' is not a sha256"
+  store=$(tp "$EXT_STORE"); cur=$(ext_running)
+  if [ "$cur" = "$want" ]; then
+    # a record of a trial that fell back is no longer pending
+    rm -f "$store/pending"
+    info "ext-prepare: this snapshot runs the release's harvester-host extension (${want:0:16}...) already; nothing to do"
+    return 0
+  fi
+  [ -n "$src" ] && [ -f "$src" ] || die "ext-prepare: the release's extension file is needed ('$src')"
+  [ "$(sha_of "$src")" = "$want" ] || die "ext-prepare: $src does not have the sha256 $want"
+  booted=$(booted_snapshot)
+  [[ "$booted" =~ ^[0-9]+$ ]] || die "ext-prepare: cannot tell the booted snapshot from the kernel command line"
+  mkdir -p "$store/snapshot"
+  [ -f "$store/$cur.raw" ] || install_durable 644 "$(tp "$EXT_LIVE")" "$store/$cur.raw"
+  install_durable 644 "$src" "$store/$want.raw"
+  write_durable "$store/snapshot/$booted" "$cur"
+  write_durable "$store/pending" "$want $booted"
+  # the unit and its script into the RUNNING /etc: this snapshot (the fallback) keeps them, the merge carries them
+  etc=$(tp /etc)
+  mkdir -p "$etc/harvester" "$etc/systemd/system/sysinit.target.wants"
+  write_ext_file 755 "$etc${EXT_SCRIPT#/etc}" emit_ext_select_script
+  write_ext_file 644 "$etc/systemd/system/$EXT_UNIT" emit_ext_unit
+  ln -sfn "../$EXT_UNIT" "$etc/systemd/system/sysinit.target.wants/$EXT_UNIT"
+  if command -v restorecon > /dev/null; then
+    restorecon -R -i "$store" "$etc${EXT_SCRIPT#/etc}" "$etc/systemd/system/$EXT_UNIT" \
+      "$etc/systemd/system/sysinit.target.wants/$EXT_UNIT" 2> /dev/null || true
+  fi
+  info "ext-prepare: snapshot $booted keeps the harvester-host extension ${cur:0:16}...; the next snapshot gets ${want:0:16}... ($EXT_STORE, $EXT_UNIT)"
+}
+# write_ext_file <mode> <target> <emit function>: the function's output at the target, durably, unless it is there
+write_ext_file() {
+  local tmp; tmp=$(mktemp)
+  "$3" > "$tmp"
+  install_durable "$1" "$tmp" "$2"
+  rm -f "$tmp"
+}
+
+step_ext_bind() {
+  local trial="$1" store want fb rest
+  [ "$(host_kind)" = elemental3 ] || die "ext-bind runs on Elemental 3; this host is $(host_kind)"
+  [[ "$trial" =~ ^[0-9]+$ ]] || die "ext-bind: '$trial' is not a snapshot number"
+  store=$(tp "$EXT_STORE")
+  if [ ! -f "$store/pending" ]; then info "ext-bind: no extension change prepared; snapshot $trial runs /var/lib/extensions"; return 0; fi
+  read -r want fb rest < "$store/pending" || true
+  is_sha "$want" && [ -f "$store/$want.raw" ] || die "ext-bind: the prepared extension is not in $EXT_STORE"
+  [ "$trial" != "$fb" ] || die "ext-bind: snapshot $trial is the fallback, not a new snapshot"
+  write_durable "$store/snapshot/$trial" "$want"
+  write_durable "$store/pending" "$want $fb $trial"
+  info "ext-bind: snapshot $trial runs the harvester-host extension ${want:0:16}..., snapshot $fb keeps $(cat "$store/snapshot/$fb" 2> /dev/null | cut -c1-16)..."
+}
+
+step_ext_confirm() {
+  local store booted want fb trial keep f n
+  [ "$(host_kind)" = elemental3 ] || die "ext-confirm runs on Elemental 3; this host is $(host_kind)"
+  store=$(tp "$EXT_STORE")
+  if [ ! -f "$store/pending" ]; then info "ext-confirm: no extension change pending"; return 0; fi
+  read -r want fb trial < "$store/pending" || true
+  booted=$(booted_snapshot)
+  if [ -z "${trial:-}" ] || [ "$booted" != "$trial" ]; then
+    info "ext-confirm: the extension change is for snapshot ${trial:-none}; this boot runs snapshot $booted; nothing to do"
+    return 0
+  fi
+  is_sha "$want" && [ -f "$store/$want.raw" ] || die "ext-confirm: the extension of snapshot $booted is not in $EXT_STORE"
+  install_durable 644 "$store/$want.raw" "$(tp "$EXT_LIVE")"
+  if command -v restorecon > /dev/null; then restorecon -i "$(tp "$EXT_LIVE")" 2> /dev/null || true; fi
+  # the confirmed snapshot runs /var/lib/extensions from its next boot; the running merge keeps its open file
+  rm -f "$(tp "$EXT_RUN_LINK")"
+  for f in "$store"/snapshot/*; do
+    [ -e "$f" ] || continue
+    n=${f##*/}; [ "$n" = "$fb" ] || rm -f "$f"
+  done
+  keep=$(cat "$store/snapshot/$fb" 2> /dev/null || true)
+  for f in "$store"/*.raw; do
+    [ -e "$f" ] || continue
+    [ "${f##*/}" = "$keep.raw" ] || rm -f "$f"
+  done
+  rm -f "$store/pending"
+  sync "$store" 2> /dev/null || true
+  # the release's file this job downloaded for ext-prepare
+  f=$(tp "$E3M/download/harvester-host.raw")
+  if [ -f "$f" ] && [ "$(sha_of "$f")" = "$want" ]; then rm -f "$f"; fi
+  info "ext-confirm: snapshot $booted runs the harvester-host extension ${want:0:16}... from $EXT_LIVE; kept for snapshot $fb: ${keep:0:16}${keep:+...}"
+}
+
+status_c80() {
+  local n l=-
+  n=$(booted_snapshot)
+  [ -L "$(tp "$EXT_RUN_LINK")" ] && l=$(readlink "$(tp "$EXT_RUN_LINK")")
+  echo "c80 extension: booted=$n runs=$(ext_running 2> /dev/null | cut -c1-16) live=$([ -f "$(tp "$EXT_LIVE")" ] && sha_of "$(tp "$EXT_LIVE")" | cut -c1-16) run-link=$l unit=$(u_en "$EXT_UNIT")/$(u_ac "$EXT_UNIT")"
+  echo "c80 store: $(cd "$(tp "$EXT_STORE")" 2> /dev/null && for f in snapshot/* pending; do [ -f "$f" ] && printf '%s=%s ' "$f" "$(cut -c1-16 "$f" | tr '\n' ' ')"; done; ls ./*.raw 2> /dev/null | cut -c3-18 | tr '\n' ' ')"
 }
 
 # ==== C16: carry-time (new system; the prepare hook does the same at the migration) ===================================
@@ -631,7 +836,9 @@ check_args() {
   local step="$1"; shift
   local bad=0
   case "$step" in
-    status|stage|stage-os|carry-units|carry-time|label-rke2|tidy-dropins) [ $# = 0 ] || bad=1 ;;
+    status|stage|stage-os|carry-units|carry-time|label-rke2|tidy-dropins|ext-current|ext-confirm) [ $# = 0 ] || bad=1 ;;
+    ext-prepare) [ $# = 1 ] || [ $# = 2 ] || bad=1 ;;
+    ext-bind) [ $# = 1 ] || bad=1 ;;
     upgrade-precheck) [ $# = 0 ] || { [ $# = 2 ] && [ "$1" = --facts ]; } || bad=1 ;;
     install-durable) [ $# = 3 ] && [ -f "$2" ] || bad=1 ;;
   esac
@@ -644,7 +851,7 @@ main() {
   case "$step" in
     "") usage >&2; exit 2 ;;
     -h|--help|help) usage ;;
-    status|carry-units|carry-time|label-rke2|tidy-dropins|upgrade-precheck)
+    status|carry-units|carry-time|label-rke2|tidy-dropins|upgrade-precheck|ext-current|ext-prepare|ext-bind|ext-confirm)
       check_args "$step" "$@"
       if ! on_host; then stage_self; exec nsenter -t 1 -m -u -i -n -- env HOST_DIR= "$E3M/bin/e3m-convert" "$step" "$@"; fi
       if [ "$(id -u)" != 0 ] && ! { [ "$step" = upgrade-precheck ] && [ "${1:-}" = --facts ]; }; then
@@ -653,6 +860,8 @@ main() {
       case "$step" in
         status) step_status ;; carry-units) step_carry_units ;; carry-time) step_carry_time ;;
         label-rke2) step_label_rke2 ;; tidy-dropins) step_tidy_dropins ;; upgrade-precheck) step_upgrade_precheck "$@" ;;
+        ext-current) step_ext_current ;; ext-prepare) step_ext_prepare "$@" ;; ext-bind) step_ext_bind "$@" ;;
+        ext-confirm) step_ext_confirm ;;
       esac ;;
     stage|stage-os) check_args "$step" "$@"
       case "$step" in stage) step_stage ;; stage-os) step_stage_os ;; esac ;;
