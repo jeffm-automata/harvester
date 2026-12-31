@@ -730,7 +730,8 @@ set_nic_names_by_mac_address() {
 #     old boot loader starts the old system again (e3m_migrate_os, e3m_migrate_trial);
 #   - a node that already runs Elemental 3 is upgraded by "elemental3ctl upgrade --trial" to the OS tree this image
 #     carries when the release's "os" differs from the node's PRETTY_NAME (e3m_tool_upgrade_os), with the same trial
-#     boot, health check and fallback to the previous snapshot.
+#     boot, health check and fallback to the previous snapshot; the new snapshot runs the release's host extension and
+#     the previous snapshot the one it ran (e3m_extension_prepare, e3m-convert ext-*).
 # Both use two job flows (elemental3.jobFlow):
 #   two-pass (default): the job reboots the host while its container still runs; the Job replaces the failed pod when
 #     the node is Ready again, post-drain runs again, and finds the new system confirmed (exit 0) or the node back on
@@ -739,7 +740,8 @@ set_nic_names_by_mac_address() {
 #     boot; a node that comes back on the previous system stays "Waiting Reboot" (the controller cannot tell).
 # Harvester's done criterion is unchanged: the node's osImage must equal the release's "os".
 # e3m-convert (elemental3-interim/) keeps only Harvester's host steps the tool does not do: stage, stage-os,
-# upgrade-precheck, and the fix-ups of a converted node (carry-units, label-rke2, carry-time).
+# upgrade-precheck, the fix-ups of a converted node (carry-units, label-rke2, carry-time), and the host extension of
+# each snapshot on an OS upgrade (ext-current, ext-prepare, ext-bind, ext-confirm).
 E3M_CONVERT="${E3M_CONVERT:-/usr/local/bin/e3m-convert}"
 E3M_STAGING=/usr/local/e3-migration                    # staging directory on the host (COS_PERSISTENT, kept across reboots)
 E3_TOOL="$E3M_STAGING/elemental3ctl"                   # this image's elemental3ctl, staged on the host by e3m-convert
@@ -854,6 +856,28 @@ e3m_fetch_extension()
   curl -fsS --retry 3 -o "$d/harvester-host.raw" "$SYSEXT_URL" || { echo "e3m: downloading $SYSEXT_URL failed; retried"; exit 1; }
   echo "$REPO_E3_EXTENSION_SHA256  $d/harvester-host.raw" | sha256sum -c - || { echo "e3m: $SYSEXT_URL has the wrong checksum; retried"; exit 1; }
   SYSEXT_URL="file://$E3M_STAGING/download/harvester-host.raw"
+}
+
+# e3m_extension_prepare: before "elemental3ctl upgrade --trial" of a node that runs Elemental 3, the release's host
+# extension for the new snapshot (e3m-convert ext-prepare: the running snapshot, the fallback, keeps the extension it
+# runs; a boot unit in the running /etc, which the upgrade carries into the new snapshot, picks each snapshot's
+# extension). Nothing is downloaded or written when the running snapshot has the release's extension already.
+e3m_extension_prepare()
+{
+  local cur
+  if [ -z "$REPO_E3_EXTENSION" ] || [ -z "$REPO_E3_EXTENSION_SHA256" ]; then
+    echo "e3m: the release names no host extension; the node keeps its own"
+    return 0
+  fi
+  cur=$(HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-current | tail -n 1) || { echo "e3m: the node's host extension cannot be read; retried"; exit 1; }
+  if [ "$cur" = "$REPO_E3_EXTENSION_SHA256" ]; then
+    HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-prepare "$REPO_E3_EXTENSION_SHA256" || { echo "e3m: ext-prepare failed; retried"; exit 1; }
+    return 0
+  fi
+  echo "e3m: the node runs host extension ${cur:0:16}...; the release brings ${REPO_E3_EXTENSION_SHA256:0:16}..."
+  e3m_fetch_extension
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-prepare "$REPO_E3_EXTENSION_SHA256" "$E3M_STAGING/download/harvester-host.raw" ||
+    { echo "e3m: ext-prepare failed; the running snapshot is unchanged and the default; retried"; exit 1; }
 }
 
 # e3m_migrate_step <verb> [args]: one migrate verb on the host, its output in a log on the node; a failure is retried
@@ -1039,6 +1063,7 @@ e3m_tool_upgrade_os()
         # armed on this boot, the reboot into the trial has not happened yet
         [ "${mark%% *}" = "$HARVESTER_UPGRADE_NAME" ] ||
           stop_node_upgrade "$(e3_tool_stop "a trial boot of snapshot $trial is armed on this node, but not by this Upgrade")"
+        HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-bind "$trial" || { echo "e3m: ext-bind failed; retried"; exit 1; }
         echo "$HARVESTER_UPGRADE_NAME $trial" > "$HOST_DIR$E3_TRIAL_MARK"
         echo "e3m: snapshot $trial is armed for its trial boot; rebooting"
         if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi
@@ -1058,6 +1083,7 @@ e3m_tool_upgrade_os()
     confirmed)
       if [ "$ours" = 1 ] && [ "$booted" = "$trial" ]; then
         echo "e3m: snapshot $trial passed its trial boot and is confirmed"
+        HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-confirm || echo "e3m: WARN: ext-confirm failed; the snapshot keeps its host extension through its record, older ones stay on /var"
         e3_after_confirm
         e3_host "$E3_TOOL" boot status || true
         return
@@ -1086,6 +1112,8 @@ e3m_tool_upgrade_os()
   # RKE2's SELinux label drop-in into the running /etc, which the tool merges into the new snapshot
   HOST_DIR="$HOST_DIR" "$E3M_CONVERT" label-rke2 || echo "e3m: WARN: label-rke2 failed; the new snapshot may start RKE2 as unconfined_service_t"
   "$E3M_CONVERT" install-durable 755 "$E3_NODE_READY_SRC" "$HOST_DIR$E3_NODE_READY"
+  # the release's host extension for the new snapshot, before the tool merges the running /etc into it
+  e3m_extension_prepare
   echo "$HARVESTER_UPGRADE_NAME" > "$HOST_DIR$E3_TRIAL_MARK"
   echo "e3m: elemental3ctl upgrade --trial: \"$CURRENT_OS_VERSION\" -> \"$REPO_OS_PRETTY_NAME\""
   if ! e3_host "$E3_TOOL" --debug upgrade --os-image "dir://$E3M_STAGING/os-tree" --trial \
@@ -1100,6 +1128,7 @@ e3m_tool_upgrade_os()
   echo "e3m: boot status: $st"
   trial=$(e3_status_field "$st" trialSnapshot)
   [ "$(e3_status_field "$st" state)" = armed ] || { echo "e3m: the tool did not arm a trial boot; retried"; exit 1; }
+  HOST_DIR="$HOST_DIR" "$E3M_CONVERT" ext-bind "$trial" || { echo "e3m: ext-bind failed; retried"; exit 1; }
   echo "$HARVESTER_UPGRADE_NAME $trial" > "$HOST_DIR$E3_TRIAL_MARK"
   echo "e3m: snapshot $trial is armed for its trial boot; rebooting"
   if [ "$flow" = single ]; then reboot_if_job_succeed; else e3m_reboot_host_and_wait; fi

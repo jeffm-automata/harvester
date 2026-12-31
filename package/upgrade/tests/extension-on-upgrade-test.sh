@@ -2,14 +2,17 @@
 # shellcheck disable=SC2016,SC2034  # the checks are strings that ok() evaluates (they read rc and the case variables)
 # C80: a Harvester Upgrade of a node that runs Elemental 3 brings the release's harvester-host extension to the new
 # snapshot, and a fallback to the previous snapshot runs the previous extension again (e3m-convert ext-current,
-# ext-prepare, ext-bind, ext-confirm and the boot unit harvester-host-extension.service).
+# ext-prepare, ext-bind, ext-confirm and the boot unit harvester-host-extension.service; upgrade_node.sh
+# e3m_extension_prepare and the calls in e3m_tool_upgrade_os).
 # Part A runs the e3m-convert steps on fake node roots (E3M_TEST_ROOT; a fresh and a migrated node) and then the
 # boot script they install, as each snapshot would at boot; where the host has systemd-sysext, "systemd-sysext list
-# --root" shows which image systemd would merge. Offline.
+# --root" shows which image systemd would merge. Part B runs upgrade_node.sh's functions with stand-ins for the tool,
+# e3m-convert and curl, and checks the order of the calls. Offline.
 # Usage: extension-on-upgrade-test.sh [harvester checkout]     exit 0 when every check passes
 set -u
 top="${1:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 conv="$top/package/upgrade/elemental3-interim/e3m-convert"
+job="$top/package/upgrade/upgrade_node.sh"
 T=$(mktemp -d); [ -n "${KEEP_T:-}" ] || trap 'rm -rf "$T"' EXIT
 pass=0 fail=0
 ok() { if eval "$2"; then pass=$((pass + 1)); echo "PASS $1"; else fail=$((fail + 1)); echo "FAIL $1"; sed 's/^/    | /' "$T/out" 2>/dev/null; fi; }
@@ -193,6 +196,88 @@ echo "../../etc/x" > "$R/var/lib/harvester-host-ext/snapshot/3"; boot "$R" 3
 ok "a malformed record selects nothing (/var/lib/extensions)" '[ ! -e "$R/run/extensions/harvester-host.raw" ] && [ "$(runs "$R")" = A ]'
 echo "$shaB" > "$R/var/lib/harvester-host-ext/snapshot/3"; boot "$R" 3
 ok "a record whose file is missing selects nothing (/var/lib/extensions)" '[ ! -e "$R/run/extensions/harvester-host.raw" ] && [ "$(runs "$R")" = A ]'
+
+echo "== B. upgrade_node.sh: when the job calls the steps"
+for f in e3m_extension_prepare e3m_fetch_extension e3m_tool_upgrade_os e3_after_confirm e3_wait_verdict; do
+  sed -n "/^$f()\$/,/^}\$/p" "$job"
+done > "$T/fn.sh"
+ok "functions extracted" '[ "$(grep -c "^[a-z0-9_]*()$" "$T/fn.sh")" = 5 ]'
+cat > "$T/e3m-convert" <<'STUB'
+#!/bin/sh
+echo "conv $*" >> "$CALLS"
+case "$1" in ext-current) echo "[00:00:00] staged"; echo "$CUR_SHA" ;; esac
+exit 0
+STUB
+cat > "$T/bin/curl" <<'STUB'
+#!/bin/sh
+echo "curl $*" >> "$CALLS"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "$CURL_SRC" "$2"; }; shift; done
+exit 0
+STUB
+chmod 755 "$T/e3m-convert" "$T/bin/curl"
+# job <case dir> <boot status json> <mark> [<status after the tool's upgrade>]: e3m_tool_upgrade_os in a subshell
+job() {
+  local d="$1"
+  mkdir -p "$d/host/usr/local/e3-migration"
+  printf '%s' "$3" > "$d/host/usr/local/e3-migration/tool-trial"
+  printf '%s' "$2" > "$d/status"; printf '%s' "${4:-}" > "$d/status-after"
+  ( export PATH="$T/bin:$PATH" CALLS="$d/calls" CURL_SRC="$T/ext-B.raw" CUR_SHA="${CUR_SHA:-$shaA}"
+    HOST_DIR="$d/host" E3M_CONVERT="$T/e3m-convert" E3M_STAGING=/usr/local/e3-migration
+    E3_TOOL=/usr/local/e3-migration/elemental3ctl E3_TRIAL_MARK=/usr/local/e3-migration/tool-trial
+    E3_NODE_READY_SRC=/dev/null E3_NODE_READY=/var/lib/harvester-upgrade/elemental3-node-ready.sh
+    E3_TRIAL_STABLE=30 E3_TRIAL_ROOT_WAIT=300 HARVESTER_UPGRADE_NAME=hvst-upgrade-x HARVESTER_UPGRADE_NODE_NAME=n1
+    CURRENT_OS_VERSION="SLES (e3p-a)" REPO_OS_PRETTY_NAME="SLES (e3p-d)" REPO_E3_OS_IMAGE=example/os:d
+    REPO_E3_EXTENSION="${REPO_E3_EXTENSION-harvester-host.raw}" REPO_E3_EXTENSION_SHA256="${REPO_E3_EXTENSION_SHA256-$shaB}"
+    UPGRADE_REPO_URL=http://upgrade-repo release_file="" REPO_E3_TRIAL_TIMEOUT=10
+    e3_status_field() { printf '%s' "$1" | yq -p=json ".$2 // \"\""; }
+    e3_host() {
+      echo "host $*" >> "$CALLS"
+      case "$*" in
+        *" boot status --cause") echo "the cause" ;;
+        *" boot status") cat "$d/status" ;;
+        *" upgrade "*) cp "$d/status-after" "$d/status" ;;
+      esac
+    }
+    e3_tool_stop() { echo "$1"; }
+    stop_node_upgrade() { echo "STOP $1" >> "$CALLS"; exit 9; }
+    e3m_reboot_host_and_wait() { echo "REBOOT" >> "$CALLS"; exit 0; }
+    reboot_if_job_succeed() { echo "REBOOT" >> "$CALLS"; exit 0; }
+    sleep() { :; }
+    # shellcheck source=/dev/null
+    . "$T/fn.sh"; e3m_tool_upgrade_os ) > "$T/out" 2>&1
+}
+seq_of() { grep -oE '^(conv [a-z0-9-]+|host [^ ]+ (--debug )?(upgrade|boot status)|curl|REBOOT|STOP)' "$1/calls" | sed -E 's/^host [^ ]+ (--debug )?/tool /' | paste -sd, -; }
+idle='{"state":"","bootedSnapshot":3}'
+armed='{"state":"armed","bootedSnapshot":3,"trialSnapshot":4,"fallbackSnapshot":3}'
+
+D="$T/b1"; job "$D" "$idle" "" "$armed"; rc=$?
+ok "an upgrade to a release with another extension: download, ext-prepare before the tool's upgrade, ext-bind of the trial, then the reboot" \
+  '[ "$rc" = 0 ] && [ "$(seq_of "$D")" = "conv stage,tool boot status,conv stage-os,conv upgrade-precheck,conv label-rke2,conv install-durable,conv ext-current,curl,conv ext-prepare,tool upgrade,tool boot status,conv ext-bind,REBOOT" ]'
+ok "ext-prepare gets the release's sha256 and the downloaded file (a host path); ext-bind the armed snapshot" \
+  'grep -qx "conv ext-prepare $shaB /usr/local/e3-migration/download/harvester-host.raw" "$D/calls" && grep -qx "conv ext-bind 4" "$D/calls" && cmp -s "$T/ext-B.raw" "$D/host/usr/local/e3-migration/download/harvester-host.raw"'
+
+D="$T/b2"; CUR_SHA="$shaB" job "$D" "$idle" "" "$armed"; rc=$?
+ok "a node that runs the release's extension already: no download, ext-prepare with the sha256 only (which writes nothing)" \
+  '[ "$rc" = 0 ] && ! grep -q "^curl" "$D/calls" && grep -qx "conv ext-prepare $shaB" "$D/calls" && [ ! -e "$D/host/usr/local/e3-migration/download/harvester-host.raw" ]'
+
+D="$T/b3"; REPO_E3_EXTENSION="" REPO_E3_EXTENSION_SHA256="" job "$D" "$idle" "" "$armed"; rc=$?
+ok "a release that names no extension: no extension step" '[ "$rc" = 0 ] && ! grep -q "conv ext-current\|conv ext-prepare\|^curl" "$D/calls" && grep -q "names no host extension" "$T/out"'
+
+D="$T/b4"; job "$D" '{"state":"confirmed","bootedSnapshot":4,"trialSnapshot":4,"fallbackSnapshot":3}' "hvst-upgrade-x 4"; rc=$?
+ok "the confirmed trial: ext-confirm, then Harvester's fix-ups" \
+  '[ "$rc" = 0 ] && [ "$(grep -oE "^conv [a-z0-9-]+" "$D/calls" | paste -sd, -)" = "conv stage,conv ext-confirm,conv carry-units,conv label-rke2,conv tidy-dropins,conv carry-time" ]'
+
+D="$T/b5"; job "$D" '{"state":"rolled-back","bootedSnapshot":3,"trialSnapshot":4,"fallbackSnapshot":3}' "hvst-upgrade-x 4"; rc=$?
+ok "a trial that fell back: the node stops, no ext-confirm (the fallback runs its recorded extension)" \
+  '[ "$rc" = 9 ] && grep -q "^STOP" "$D/calls" && ! grep -q "conv ext-" "$D/calls"'
+
+D="$T/b6"; job "$D" "$armed" "hvst-upgrade-x"; rc=$?
+ok "a pod that ended between the upgrade and the reboot: ext-bind of the armed trial before the reboot" \
+  '[ "$rc" = 0 ] && [ "$(seq_of "$D")" = "conv stage,tool boot status,conv ext-bind,REBOOT" ]'
+
+sed -n '/^e3m_migrate_os()$/,/^}$/p' "$job" > "$T/migrate.sh"
+ok "the migration path is unchanged: it fetches the extension for its hook and runs no ext- step" \
+  'grep -q "e3m_fetch_extension" "$T/migrate.sh" && ! grep -q "ext-\|e3m_extension_prepare" "$T/migrate.sh" && ! grep -q "ext-" <(sed -n "/^e3_after_confirm()\$/,/^}\$/p" "$job")'
 
 echo "extension-on-upgrade test: $pass passed, $fail failed"
 [ "$fail" = 0 ]
