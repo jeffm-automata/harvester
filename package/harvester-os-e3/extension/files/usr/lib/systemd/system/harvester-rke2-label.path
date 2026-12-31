@@ -15,6 +15,10 @@
 #
 # multi-user.target, not paths.target: the extension is merged after the boot transaction is built, and
 # ensure-sysext.service restarts multi-user.target (not paths.target) so systemd starts the extension's units.
+# The unit is enabled statically by the extension's link multi-user.target.wants/harvester-rke2-label.path under
+# /usr/lib, so it has no [Install] section: "systemctl is-enabled" reads "static" (with an [Install] section it read
+# "disabled", since systemd counts only links in /etc and /run as enabled, and "systemctl disable" could not remove
+# the link in the read-only /usr anyway).
 [Unit]
 Description=Label RKE2's files when Rancher's RKE2 installer rewrites them
 ConditionPathExists=/usr/lib/extension-release.d/extension-release.harvester-host
@@ -24,6 +28,3 @@ RequiresMountsFor=/opt/rke2/bin
 [Path]
 PathChanged=/opt/rke2/bin
 Unit=harvester-rke2-label.service
-
-[Install]
-WantedBy=multi-user.target

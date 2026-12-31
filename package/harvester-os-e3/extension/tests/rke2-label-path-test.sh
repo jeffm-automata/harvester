@@ -31,6 +31,12 @@ check "1 not linked to paths.target (reached before the extension is merged)" \
     [ ! -e "$SYS/paths.target.wants/harvester-rke2-label.path" ]
 check "1 service not enabled by itself (started only by the path unit)" \
     [ -z "$(find "$SYS" -path '*.wants/harvester-rke2-label.service' 2>/dev/null)" ]
+# systemd counts only links in /etc and /run as "enabled"; a unit with an [Install] section that is linked only under
+# /usr/lib reads "disabled" although it runs (L84 F-3). Without an [Install] section it reads "static".
+for u in harvester-rke2-label.path harvester-host-setup.service; do
+    check "1 $u has no [Install] section (enabled statically by its link)" \
+        bash -c '! grep -q "^\[Install\]" "$1"' _ "$SYS/$u"
+done
 
 # 2. what the path unit watches
 check "2 watches /opt/rke2/bin for changes (create, close after write, rename, attribute)" \
@@ -70,6 +76,23 @@ if command -v systemd-analyze >/dev/null 2>&1; then
     check "4 a path unit without a watched path is refused" [ "$rc" != 0 ]
 else
     echo "INFO 4 skipped: no systemd-analyze on this host"
+fi
+
+# 4b. what "systemctl is-enabled" prints for the extension's statically enabled units (when the host has systemctl)
+if command -v systemctl >/dev/null 2>&1; then
+    R="$T/enabled"
+    mkdir -p "$R/usr/lib/systemd/system" "$R/etc/systemd/system"
+    cp -a "$SYS/." "$R/usr/lib/systemd/system/"
+    printf '[Unit]\nDescription=Multi-User System\n' > "$R/usr/lib/systemd/system/multi-user.target"
+    for u in harvester-rke2-label.path harvester-host-setup.service; do
+        check "4b systemctl is-enabled $u reads static" [ "$(systemctl --root="$R" is-enabled "$u" 2>&1)" = static ]
+    done
+    # the check tells the old unit (with [Install], linked only under /usr/lib) apart: it read "disabled"
+    printf '\n[Install]\nWantedBy=multi-user.target\n' >> "$R/usr/lib/systemd/system/harvester-rke2-label.path"
+    check "4b with an [Install] section the same link reads disabled" \
+        [ "$(systemctl --root="$R" is-enabled harvester-rke2-label.path 2>&1)" = disabled ]
+else
+    echo "INFO 4b skipped: no systemctl on this host"
 fi
 
 # 5. stage-tree.sh puts both units and the link into the extension tree

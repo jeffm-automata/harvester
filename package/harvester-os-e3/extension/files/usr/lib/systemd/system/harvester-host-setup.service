@@ -1,8 +1,10 @@
-# Part of the harvester-host extension (no change from the T6.5 lab file except this line).
+# Part of the harvester-host extension (the T6.5 lab file, without its [Install] section since C81: see below).
 # Part of the harvester-host systemd extension (T6.5).
 # systemd-sysusers may run before systemd-sysext has merged the extension, so the system users of the
 # packages in it (rpc, statd) would be missing on a first boot. Create them, then the state directories
 # those users own. Idempotent.
+# Enabled statically by the extension's link multi-user.target.wants/harvester-host-setup.service under /usr/lib,
+# without an [Install] section, so "systemctl is-enabled" reads "static", not "disabled" (C81).
 [Unit]
 Description=Create system users and state directories of the harvester-host extension
 ConditionPathExists=/usr/lib/extension-release.d/extension-release.harvester-host
@@ -14,6 +16,3 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/systemd-sysusers
 ExecStart=-/usr/bin/systemd-tmpfiles --create --exclude-prefix=/dev
-
-[Install]
-WantedBy=multi-user.target
