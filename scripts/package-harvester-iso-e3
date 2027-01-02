@@ -51,21 +51,9 @@ LIVE_CMDLINE="${LIVE_CMDLINE:-console=tty1 rd.emergency=reboot rd.shell=0 panic=
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
-# a repository:tag reference (no digest); the same form pkg/installer/config accepts
-REF_RE='^([a-zA-Z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
-# the full name a container runtime gives a reference (docker.io/ and library/ for Docker Hub names)
-full_ref() {
-    local r="$1" first="${1%%/*}"
-    if [ "$first" = "$r" ]; then r="docker.io/library/$r"
-    elif [[ $first != *.* && $first != *:* && $first != localhost ]]; then r="docker.io/$r"
-    elif [ "$first" = docker.io ] && [[ ${r#docker.io/} != */* ]]; then r="docker.io/library/${r#docker.io/}"; fi
-    echo "$r"
-}
-# the image names (RepoTags) of a zstd-compressed docker archive, one per line
-archive_names() {
-    zstd -dc -- "$1" | tar -xOf - manifest.json | grep -o '"RepoTags":\[[^]]*\]' |
-        sed 's/^"RepoTags":\[//; s/\]$//' | tr ',' '\n' | sed 's/^"//; s/"$//' | sed '/^$/d'
-}
+# CONTROLLER_ARCHIVE / CONTROLLER_IMAGE: checks and the bundle entries, shared with package-harvester-release-e3
+# shellcheck source=scripts/lib/controller-image
+source "$here/lib/controller-image"
 # hard links when source and target are on one filesystem, a copy otherwise
 link_or_copy() { # <source> <target>
     if cp -al -- "$1" "$2" 2> /dev/null; then echo linked; return 0; fi
@@ -83,29 +71,7 @@ compgen -G "$BUNDLE_DIR/harvester/images/*.tar.zst" > /dev/null ||
 [ -f "$RELEASE_FILE" ] || die "$RELEASE_FILE is missing"
 [ -f "$LIVE_SETUP" ] || die "$LIVE_SETUP is missing"
 command -v "$E3CTL" > /dev/null || die "$E3CTL not found"
-if [ "$CONTROLLER_ARCHIVE" = none ]; then
-    [ -z "$CONTROLLER_IMAGE" ] || die "CONTROLLER_IMAGE is set but CONTROLLER_ARCHIVE is none"
-    echo "WARNING: CONTROLLER_ARCHIVE=none: a cluster installed from this ISO runs the controller of $BUNDLE_DIR, not this build's"
-else
-    [ -f "$CONTROLLER_ARCHIVE" ] || die "$CONTROLLER_ARCHIVE is missing"
-    [[ $CONTROLLER_ARCHIVE == *.tar.zst ]] || die "$CONTROLLER_ARCHIVE must be a zstd-compressed docker archive named *.tar.zst (the installer places *.tar.zst archives)"
-    command -v zstd > /dev/null || die "zstd not found (needed to read $CONTROLLER_ARCHIVE)"
-    names="$(archive_names "$CONTROLLER_ARCHIVE")" || die "$CONTROLLER_ARCHIVE is not a zstd-compressed docker archive (no manifest.json with RepoTags)"
-    if [ -z "$CONTROLLER_IMAGE" ]; then
-        [ "$(echo "$names" | grep -c .)" = 1 ] ||
-            die "$CONTROLLER_ARCHIVE carries $(echo "$names" | grep -c .) image names ($(tr "\n" " " <<< "$names")); set CONTROLLER_IMAGE"
-        CONTROLLER_IMAGE="$names"
-    fi
-    [[ $CONTROLLER_IMAGE =~ $REF_RE ]] || die "CONTROLLER_IMAGE $CONTROLLER_IMAGE is not a repository:tag reference"
-    CONTROLLER_IMAGE="$(full_ref "$CONTROLLER_IMAGE")"
-    found=""
-    while read -r n; do [ -z "$n" ] || [ "$(full_ref "$n")" != "$CONTROLLER_IMAGE" ] || found=1; done <<< "$names"
-    [ -n "$found" ] || die "$CONTROLLER_ARCHIVE does not carry $CONTROLLER_IMAGE (it carries: $(tr "\n" " " <<< "$names"))"
-    case "$CONTROLLER_IMAGE" in
-        localhost/*|localhost:*) echo "WARNING: $CONTROLLER_IMAGE is a localhost name: it works only where the archive was imported" ;;
-    esac
-    echo "Controller image of this ISO: $CONTROLLER_IMAGE"
-fi
+controller_image_check ISO "a cluster installed from this ISO runs the controller of $BUNDLE_DIR, not this build's"
 
 # stage only what this script owns; never remove a directory it did not make
 if [ -e "$STAGE_DIR" ]; then
@@ -123,23 +89,16 @@ echo "Bundle staged ($how)"
 if [ "$CONTROLLER_ARCHIVE" != none ]; then
     # as scripts/build-iso adds an image archive of its own build: archive, image list, an images.common entry of
     # metadata.yaml; and the name the installer sets in the harvester chart (pkg/installer/config)
-    b="$STAGE_DIR/bundle" n="harvester-controller-${CONTROLLER_IMAGE##*:}"
+    b="$STAGE_DIR/bundle" n="$CONTROLLER_NAME"
     for f in "$b/harvester/images/$n.tar.zst" "$b/harvester/images-lists/$n.txt" "$b/harvester/controller-image"; do
         [ ! -e "$f" ] || die "$BUNDLE_DIR already has ${f#"$b"/}"
     done
     grep -q '^  common:$' "$b/metadata.yaml" || die "$BUNDLE_DIR/metadata.yaml has no images.common list"
     mkdir -p "$b/harvester/images-lists"
     link_or_copy "$CONTROLLER_ARCHIVE" "$b/harvester/images/$n.tar.zst" > /dev/null
-    echo "$CONTROLLER_IMAGE" > "$b/harvester/images-lists/$n.txt"
-    echo "$CONTROLLER_IMAGE" > "$b/harvester/controller-image"
+    controller_name_files "$b/harvester/images-lists/$n.txt" "$b/harvester/controller-image"
     # a new file replaces metadata.yaml: with hard links it is BUNDLE_DIR's own file, which stays as it is
-    awk -v l="/harvester/images-lists/$n.txt" -v a="/harvester/images/$n.tar.zst" '
-        function add() { print "    - list: " l; print "      archive: " a; done = 1 }
-        /^  common:$/ { incommon = 1; print; next }
-        incommon && !/^    / { add(); incommon = 0 }
-        { print }
-        END { if (incommon) add(); if (!done) exit 1 }' "$b/metadata.yaml" > "$b/metadata.yaml.new"
-    mv -f "$b/metadata.yaml.new" "$b/metadata.yaml"
+    metadata_append_common "$b/metadata.yaml" "$b/metadata.yaml" "/harvester/images-lists/$n.txt" "/harvester/images/$n.tar.zst"
 fi
 cp "$RELEASE_FILE" "$STAGE_DIR/harvester-release.yaml"
 # the tool that builds the ISO is the one the live system installs with (live-setup.sh points the installer at it)

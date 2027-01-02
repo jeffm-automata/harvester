@@ -1,0 +1,86 @@
+# shellcheck shell=bash
+# The Harvester controller image an Elemental 3 medium carries, shared by scripts/package-harvester-iso-e3 (installer
+# ISO) and scripts/package-harvester-release-e3 (release ISO). Sourced; the caller defines die().
+#
+#   CONTROLLER_ARCHIVE  the controller image of the build as a zstd-compressed docker archive ("podman save --format
+#                       docker-archive IMAGE | zstd"), saved under the name the cluster runs it by; "none" for a medium
+#                       without its own controller. No default.
+#   CONTROLLER_IMAGE    that name, repository:tag (default: the one name the archive carries).
+#
+# On the medium the image is added as scripts/build-iso adds an image of its own build: the archive under
+# harvester/images, an image list under harvester/images-lists, an images.common entry of metadata.yaml; and
+# harvester/controller-image names it (one line). harvester-installer sets the harvester chart's
+# containers.apiserver.image to it (pkg/installer/config); the Upgrade's manifests job does the same
+# (package/upgrade/upgrade_manifests.sh, detect_repo_controller_image).
+
+# a repository:tag reference (no digest); the same form pkg/installer/config and upgrade_manifests.sh accept
+CONTROLLER_REF_RE='^([a-zA-Z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+
+# the full name a container runtime gives a reference (docker.io/ and library/ for Docker Hub names)
+full_ref() {
+    local r="$1" first="${1%%/*}"
+    if [ "$first" = "$r" ]; then r="docker.io/library/$r"
+    elif [[ $first != *.* && $first != *:* && $first != localhost ]]; then r="docker.io/$r"
+    elif [ "$first" = docker.io ] && [[ ${r#docker.io/} != */* ]]; then r="docker.io/library/${r#docker.io/}"; fi
+    echo "$r"
+}
+
+# the image names (RepoTags) of a zstd-compressed docker archive, one per line
+archive_names() {
+    zstd -dc -- "$1" | tar -xOf - manifest.json | grep -o '"RepoTags":\[[^]]*\]' |
+        sed 's/^"RepoTags":\[//; s/\]$//' | tr ',' '\n' | sed 's/^"//; s/"$//' | sed '/^$/d'
+}
+
+# controller_image_check <what the medium is> <what "none" means>: checks CONTROLLER_ARCHIVE and CONTROLLER_IMAGE
+# before anything is written; sets CONTROLLER_IMAGE to the full name (empty for none) and CONTROLLER_NAME to the base
+# name of the archive and image list on the medium (harvester-controller-<tag>). A missing or malformed value stops
+# the build (die); "none" builds with a warning.
+controller_image_check() {
+    local what="$1" none_means="$2" names n found=""
+    CONTROLLER_IMAGE="${CONTROLLER_IMAGE:-}" CONTROLLER_NAME=""
+    [ -n "${CONTROLLER_ARCHIVE:-}" ] || die "CONTROLLER_ARCHIVE (the controller image archive of this build, or none) is not set"
+    if [ "$CONTROLLER_ARCHIVE" = none ]; then
+        [ -z "$CONTROLLER_IMAGE" ] || die "CONTROLLER_IMAGE is set but CONTROLLER_ARCHIVE is none"
+        echo "WARNING: CONTROLLER_ARCHIVE=none: $none_means"
+        return 0
+    fi
+    [ -f "$CONTROLLER_ARCHIVE" ] || die "$CONTROLLER_ARCHIVE is missing"
+    [[ $CONTROLLER_ARCHIVE == *.tar.zst ]] || die "$CONTROLLER_ARCHIVE must be a zstd-compressed docker archive named *.tar.zst (the installer places *.tar.zst archives)"
+    command -v zstd > /dev/null || die "zstd not found (needed to read $CONTROLLER_ARCHIVE)"
+    names="$(archive_names "$CONTROLLER_ARCHIVE")" || die "$CONTROLLER_ARCHIVE is not a zstd-compressed docker archive (no manifest.json with RepoTags)"
+    if [ -z "$CONTROLLER_IMAGE" ]; then
+        [ "$(echo "$names" | grep -c .)" = 1 ] ||
+            die "$CONTROLLER_ARCHIVE carries $(echo "$names" | grep -c .) image names ($(tr "\n" " " <<< "$names")); set CONTROLLER_IMAGE"
+        CONTROLLER_IMAGE="$names"
+    fi
+    [[ $CONTROLLER_IMAGE =~ $CONTROLLER_REF_RE ]] || die "CONTROLLER_IMAGE $CONTROLLER_IMAGE is not a repository:tag reference"
+    CONTROLLER_IMAGE="$(full_ref "$CONTROLLER_IMAGE")"
+    while read -r n; do [ -z "$n" ] || [ "$(full_ref "$n")" != "$CONTROLLER_IMAGE" ] || found=1; done <<< "$names"
+    [ -n "$found" ] || die "$CONTROLLER_ARCHIVE does not carry $CONTROLLER_IMAGE (it carries: $(tr "\n" " " <<< "$names"))"
+    case "$CONTROLLER_IMAGE" in
+        localhost/*|localhost:*) echo "WARNING: $CONTROLLER_IMAGE is a localhost name: it works only where the archive was imported" ;;
+    esac
+    # shellcheck disable=SC2034 # read by the scripts that source this file
+    CONTROLLER_NAME="harvester-controller-${CONTROLLER_IMAGE##*:}"
+    echo "Controller image of this $what: $CONTROLLER_IMAGE"
+}
+
+# controller_name_files <image list file> <controller-image file>: both hold the one line CONTROLLER_IMAGE
+controller_name_files() {
+    echo "$CONTROLLER_IMAGE" > "$1"
+    echo "$CONTROLLER_IMAGE" > "$2"
+}
+
+# metadata_append_common <metadata.yaml> <out> <list> <archive>: <out> = <metadata.yaml> with one more images.common
+# entry, after the last one (the layout of Harvester's bundle: "  common:", entries indented by four). <out> is a new
+# file; the input stays as it is (it may be a hard link to the input bundle).
+metadata_append_common() {
+    grep -q '^  common:$' "$1" || die "$1 has no images.common list"
+    awk -v l="$3" -v a="$4" '
+        function add() { print "    - list: " l; print "      archive: " a; done = 1 }
+        /^  common:$/ { incommon = 1; print; next }
+        incommon && !/^    / { add(); incommon = 0 }
+        { print }
+        END { if (incommon) add(); if (!done) exit 1 }' "$1" > "$2.new" || die "cannot add an images.common entry to $1"
+    mv -f "$2.new" "$2"
+}
