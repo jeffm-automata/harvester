@@ -14,7 +14,9 @@
 #   E3CTL              elemental3ctl (default: elemental3ctl in PATH); it builds the ISO, and the ISO carries it as
 #                      /elemental3ctl, with which the live system installs (live-setup.sh): the install uses the
 #                      release's pinned tool, not the OS image's own elemental3ctl
-#   STAGE_DIR          where the ISO's extra content is staged (default: $OUTPUT_DIR/iso-stage)
+#   STAGE_DIR          where the ISO's extra content is staged (default: $OUTPUT_DIR/iso-stage). The bundle is staged
+#                      with hard links when STAGE_DIR and BUNDLE_DIR are on one filesystem (the bundle's files then get
+#                      the ISO's read modes themselves), with a copy otherwise
 # The ISO keeps Harvester's layout for what harv-install-e3 reads: /bundle and /harvester-release.yaml; the
 # extension is in /extensions, where Elemental 3 installer media load extensions from.
 set -euo pipefail
@@ -35,6 +37,13 @@ LIVE_SETUP="$TOP/package/harvester-os-e3/live-setup.sh"
 LIVE_CMDLINE="${LIVE_CMDLINE:-console=tty1 rd.emergency=reboot rd.shell=0 panic=10}"
 
 die() { echo "ERROR: $*" >&2; exit 1; }
+# hard links when source and target are on one filesystem, a copy otherwise
+link_or_copy() { # <source> <target>
+    if cp -al -- "$1" "$2" 2> /dev/null; then echo linked; return 0; fi
+    rm -rf -- "$2"
+    cp -R -- "$1" "$2"
+    echo copied
+}
 
 [ "$(basename "$HOST_EXTENSION")" = harvester-host.raw ] ||
     die "the extension file must be named harvester-host.raw (systemd-sysext takes the name from the file)"
@@ -55,11 +64,20 @@ fi
 mkdir -p "$STAGE_DIR/extensions" "$OUTPUT_DIR"
 touch "$STAGE_DIR/.harvester-iso-stage"
 cp "$HOST_EXTENSION" "$STAGE_DIR/extensions/harvester-host.raw"
-cp -R "$BUNDLE_DIR" "$STAGE_DIR/bundle"
+# the bundle is several GB: hard links instead of a second copy where the filesystem allows (the tool copies the stage
+# into its ISO tree once more)
+how=$(link_or_copy "$BUNDLE_DIR" "$STAGE_DIR/bundle")
+echo "Bundle staged ($how)"
 cp "$RELEASE_FILE" "$STAGE_DIR/harvester-release.yaml"
 # the tool that builds the ISO is the one the live system installs with (live-setup.sh points the installer at it)
 install -m 0755 "$(command -v "$E3CTL")" "$STAGE_DIR/elemental3ctl"
-chmod -R a=r,u+w,a+X "$STAGE_DIR/bundle"
+if [ "$how" = copied ]; then
+    chmod -R a=r,u+w,a+X "$STAGE_DIR/bundle"
+else
+    # the directories are the stage's own; the files are BUNDLE_DIR's: only make them readable where they are not
+    find "$STAGE_DIR/bundle" -type d -exec chmod a=rx,u+w {} +
+    find "$STAGE_DIR/bundle" -type f ! -perm -0444 -exec chmod a+r {} +
+fi
 
 "$E3CTL" --debug build-installer --type iso --os-image "$OS_IMAGE" --overlay "dir://$STAGE_DIR" \
     --config "$LIVE_SETUP" --cmdline "$LIVE_CMDLINE" --name "$ISO_NAME" --output "$OUTPUT_DIR"

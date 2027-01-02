@@ -134,5 +134,27 @@ pkg HOST_EXTENSION="$T/in/harvester-host-1.raw"; rc=$?
 check "P2 versioned extension file name refused" [ "$rc" != 0 ]
 cleanup_t
 
+# P4: F-2: the stage holds the bundle as hard links on one filesystem (no second copy of several GB); a copy where
+# links fail (other filesystem)
+newdir; pkg_inputs
+pkg; rc=$?
+check "P4 exits 0" [ "$rc" = 0 ]
+check "P4 bundle archive staged as a hard link" [ "$(stat -c %i "$T/in/bundle/harvester/images/harvester-images.tar.zst")" = "$(stat -c %i "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" ]
+check "P4 says linked" grep -qx "Bundle staged (linked)" "$T/pkgout"
+check "P4 files readable for the ISO" [ "$(stat -c %a "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" != 600 ] && [ -r "$T/out/iso-stage/bundle/metadata.yaml" ]
+cleanup_t
+newdir; pkg_inputs
+chmod 600 "$T/in/bundle/harvester/images/harvester-images.tar.zst"
+# a cp that cannot link (as across filesystems: EXDEV) and copies otherwise
+printf '#!/bin/sh\ncase "$1" in -al) echo "cp: cannot create hard link: Invalid cross-device link" >&2; exit 1;; esac\nexec /usr/bin/cp "$@"\n' > "$T/bin/cp"
+chmod +x "$T/bin/cp"
+pkg; rc=$?
+check "P4 no links: exits 0" [ "$rc" = 0 ]
+check "P4 no links: bundle copied" [ "$(stat -c %i "$T/in/bundle/harvester/images/harvester-images.tar.zst")" != "$(stat -c %i "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" ] && cmp -s "$T/in/bundle/harvester/images/harvester-images.tar.zst" "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst"
+check "P4 no links: says copied" grep -qx "Bundle staged (copied)" "$T/pkgout"
+check "P4 no links: copy gets the ISO's modes" [ "$(stat -c %a "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" = 644 ]
+check "P4 no links: input modes untouched" [ "$(stat -c %a "$T/in/bundle/harvester/images/harvester-images.tar.zst")" = 600 ]
+cleanup_t
+
 echo "passed $PASS, failed $FAIL"
 [ "$FAIL" = 0 ]
