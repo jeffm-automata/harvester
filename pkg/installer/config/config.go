@@ -335,6 +335,9 @@ type HarvesterConfig struct {
 	SystemSettings              map[string]string `json:"systemSettings,omitempty"`
 	LoggingChartVersion         string            `json:"loggingChartVersion,omitempty"`
 	KubeovnOperatorChartVersion string            `json:"kubeovnChartVersion,omitempty"`
+	// HarvesterControllerImage is the controller image (repository:tag) the harvester chart runs; empty: the chart's
+	// own. Defaults to the image the installer medium carries (MediaControllerImageFile).
+	HarvesterControllerImage string `json:"harvesterControllerImage,omitempty"`
 }
 
 func NewHarvesterConfig() *HarvesterConfig {

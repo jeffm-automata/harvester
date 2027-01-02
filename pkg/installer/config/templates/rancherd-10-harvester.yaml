@@ -148,6 +148,10 @@ resources:
         apiserver:
           image:
             imagePullPolicy: "IfNotPresent"
+            {{- if .ControllerImageTag }}
+            repository: "{{ .ControllerImageRepository }}"
+            tag: "{{ .ControllerImageTag }}"
+            {{- end }}
           hciMode: true
       multus:
         enabled: false

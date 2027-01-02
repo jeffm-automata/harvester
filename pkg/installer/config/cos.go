@@ -308,6 +308,9 @@ func setConfigDefaultValues(config *HarvesterConfig) {
 	if config.HarvesterChartVersion == "" {
 		config.HarvesterChartVersion = HarvesterChartVersion
 	}
+	if config.HarvesterControllerImage == "" {
+		config.HarvesterControllerImage = mediaControllerImage()
+	}
 	if config.MonitoringChartVersion == "" {
 		config.MonitoringChartVersion = MonitoringChartVersion
 	}
