@@ -79,11 +79,31 @@ check "L3 no installer drop-in" [ ! -e "$T/root/etc/systemd/system/getty@tty1.se
 check "L3 extensions still linked" [ -L "$T/root/run/extensions" ]
 cleanup_t
 
+# a zstd-compressed docker archive as "podman save --format docker-archive | zstd" writes it: manifest.json names the
+# image (RepoTags)
+fake_archive() { # <file> <name>...
+    local d="$T/arch.$$" tags="" n
+    mkdir -p "$d"; for n in "${@:2}"; do tags="$tags${tags:+,}\"$n\""; done
+    printf '[{"Config":"c.json","RepoTags":[%s],"Layers":["l.tar"]}]\n' "$tags" > "$d/manifest.json"
+    echo '{}' > "$d/c.json"; echo layer > "$d/l.tar"
+    tar -C "$d" -cf - manifest.json c.json l.tar | zstd -q -o "$1"; rm -rf "$d"
+}
 pkg_inputs() {
-    mkdir -p "$T/in/bundle/harvester/images" "$T/out"
+    mkdir -p "$T/in/bundle/harvester/images" "$T/in/bundle/harvester/images-lists" "$T/out"
     echo ext > "$T/in/harvester-host.raw"
     echo img > "$T/in/bundle/harvester/images/harvester-images.tar.zst"
-    echo "images: {}" > "$T/in/bundle/metadata.yaml"
+    echo "docker.io/rancher/harvester:v1.9.0" > "$T/in/bundle/harvester/images-lists/harvester-images.txt"
+    # the layout of the official v1.9.0 bundle's metadata.yaml (common, then rke2 and agent)
+    cat > "$T/in/bundle/metadata.yaml" <<'YAML'
+images:
+  common:
+    - list: /harvester/images-lists/harvester-images.txt
+      archive: /harvester/images/harvester-images.tar.zst
+  rke2:
+    - list: /harvester/images-lists/rke2.txt
+      archive: /harvester/images/rke2.tar.zst
+YAML
+    fake_archive "$T/in/controller.tar.zst" ghcr.io/example/harvester:v1.9.0-t.1
     echo "harvester: v1.9.0" > "$T/in/harvester-release.yaml"
     # shellcheck disable=SC2016 # the stub expands these when it runs
     stub elemental3ctl 'for a; do case "$prev" in --output) o="$a";; --name) n="$a";; esac; prev="$a"; done; echo iso > "$o/$n.iso"'
@@ -92,7 +112,8 @@ pkg_inputs() {
 pkg() {
     env PATH="$T/bin:/usr/bin:/bin" OS_IMAGE=registry.example/e3/base-os:16.1 HOST_EXTENSION="$T/in/harvester-host.raw" \
         HOST_EXTENSION_SHA256="$SHA" BUNDLE_DIR="$T/in/bundle" RELEASE_FILE="$T/in/harvester-release.yaml" \
-        OUTPUT_DIR="$T/out" ISO_NAME=harvester-e3-test "$@" bash "$PKG" > "$T/pkgout" 2>&1
+        OUTPUT_DIR="$T/out" ISO_NAME=harvester-e3-test CONTROLLER_ARCHIVE="$T/in/controller.tar.zst" "$@" bash "$PKG" \
+        > "$T/pkgout" 2>&1
 }
 
 # P1: a build
@@ -134,6 +155,34 @@ pkg HOST_EXTENSION="$T/in/harvester-host-1.raw"; rc=$?
 check "P2 versioned extension file name refused" [ "$rc" != 0 ]
 cleanup_t
 
+# P3: the ISO carries this build's controller: archive, image list, metadata entry, the name the installer reads
+newdir; pkg_inputs
+pkg; rc=$?
+B="$T/out/iso-stage/bundle"
+check "P3 exits 0" [ "$rc" = 0 ]
+check "P3 controller archive in the bundle" cmp -s "$T/in/controller.tar.zst" "$B/harvester/images/harvester-controller-v1.9.0-t.1.tar.zst"
+check "P3 image list names it" [ "$(cat "$B/harvester/images-lists/harvester-controller-v1.9.0-t.1.txt")" = ghcr.io/example/harvester:v1.9.0-t.1 ]
+check "P3 controller-image names it" [ "$(cat "$B/harvester/controller-image")" = ghcr.io/example/harvester:v1.9.0-t.1 ]
+cat > "$T/want-meta" <<'YAML'
+images:
+  common:
+    - list: /harvester/images-lists/harvester-images.txt
+      archive: /harvester/images/harvester-images.tar.zst
+    - list: /harvester/images-lists/harvester-controller-v1.9.0-t.1.txt
+      archive: /harvester/images/harvester-controller-v1.9.0-t.1.tar.zst
+  rke2:
+    - list: /harvester/images-lists/rke2.txt
+      archive: /harvester/images/rke2.tar.zst
+YAML
+check "P3 metadata.yaml: the archive is the last images.common entry, the rest unchanged" cmp -s "$T/want-meta" "$B/metadata.yaml"
+check "P3 the input bundle's metadata.yaml unchanged" sh -c "! grep -q controller \"\$1\"" _ "$T/in/bundle/metadata.yaml"
+check "P3 nothing added to the input bundle" [ ! -e "$T/in/bundle/harvester/controller-image" ] && [ ! -e "$T/in/bundle/harvester/images/harvester-controller-v1.9.0-t.1.tar.zst" ]
+check "P3 says which controller" grep -qx "Controller image of this ISO: ghcr.io/example/harvester:v1.9.0-t.1" "$T/pkgout"
+pkg; rc=$?
+check "P3 a second build (same stage) exits 0" [ "$rc" = 0 ]
+check "P3 a second build adds one entry, not two" [ "$(grep -c harvester-controller "$B/metadata.yaml")" = 2 ]
+cleanup_t
+
 # P4: F-2: the stage holds the bundle as hard links on one filesystem (no second copy of several GB); a copy where
 # links fail (other filesystem)
 newdir; pkg_inputs
@@ -153,7 +202,46 @@ check "P4 no links: exits 0" [ "$rc" = 0 ]
 check "P4 no links: bundle copied" [ "$(stat -c %i "$T/in/bundle/harvester/images/harvester-images.tar.zst")" != "$(stat -c %i "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" ] && cmp -s "$T/in/bundle/harvester/images/harvester-images.tar.zst" "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst"
 check "P4 no links: says copied" grep -qx "Bundle staged (copied)" "$T/pkgout"
 check "P4 no links: copy gets the ISO's modes" [ "$(stat -c %a "$T/out/iso-stage/bundle/harvester/images/harvester-images.tar.zst")" = 644 ]
+check "P4 no links: controller archive copied" cmp -s "$T/in/controller.tar.zst" "$T/out/iso-stage/bundle/harvester/images/harvester-controller-v1.9.0-t.1.tar.zst"
 check "P4 no links: input modes untouched" [ "$(stat -c %a "$T/in/bundle/harvester/images/harvester-images.tar.zst")" = 600 ]
+cleanup_t
+
+# P5: CONTROLLER_IMAGE given: checked against the archive's names; Docker Hub short names normalised
+newdir; pkg_inputs
+fake_archive "$T/in/c2.tar.zst" docker.io/example/harvester:v1.9.0-t.2 ghcr.io/example/harvester:v1.9.0-t.2
+pkg CONTROLLER_ARCHIVE="$T/in/c2.tar.zst"; rc=$?
+check "P5 two names and no CONTROLLER_IMAGE refused" [ "$rc" != 0 ]
+check "P5 two names: nothing built" [ ! -f "$T/calls" ]
+pkg CONTROLLER_ARCHIVE="$T/in/c2.tar.zst" CONTROLLER_IMAGE=example/harvester:v1.9.0-t.2; rc=$?
+check "P5 short Docker Hub name accepted" [ "$rc" = 0 ]
+check "P5 full name written" [ "$(cat "$T/out/iso-stage/bundle/harvester/controller-image")" = docker.io/example/harvester:v1.9.0-t.2 ]
+cleanup_t
+
+# P6: refusals and the explicit opt-out
+newdir; pkg_inputs
+pkg CONTROLLER_ARCHIVE=; rc=$?
+check "P6 CONTROLLER_ARCHIVE unset refused" [ "$rc" != 0 ]
+pkg CONTROLLER_IMAGE=ghcr.io/example/harvester:v1.9.0-other; rc=$?
+check "P6 a name the archive does not carry refused" [ "$rc" != 0 ]
+pkg CONTROLLER_IMAGE=ghcr.io/example/harvester@sha256:0123; rc=$?
+check "P6 a digest reference refused" [ "$rc" != 0 ]
+cp "$T/in/controller.tar.zst" "$T/in/controller.tar"
+pkg CONTROLLER_ARCHIVE="$T/in/controller.tar"; rc=$?
+check "P6 an archive not named *.tar.zst refused" [ "$rc" != 0 ]
+echo "not an archive" | zstd -q -o "$T/in/bad.tar.zst"
+pkg CONTROLLER_ARCHIVE="$T/in/bad.tar.zst"; rc=$?
+check "P6 a file that is no docker archive refused" [ "$rc" != 0 ]
+check "P6 nothing built" [ ! -f "$T/calls" ]
+fake_archive "$T/in/local.tar.zst" localhost/e3p/harvester:v1.9.0-t.3
+pkg CONTROLLER_ARCHIVE="$T/in/local.tar.zst"; rc=$?
+check "P6 a localhost name builds, with a warning" [ "$rc" = 0 ] && grep -q "WARNING: localhost/e3p/harvester:v1.9.0-t.3 is a localhost name" "$T/pkgout"
+cleanup_t
+newdir; pkg_inputs
+pkg CONTROLLER_ARCHIVE=none; rc=$?
+check "P6 none: exits 0" [ "$rc" = 0 ]
+check "P6 none: warns that the official controller runs" grep -q "WARNING: CONTROLLER_ARCHIVE=none" "$T/pkgout"
+check "P6 none: no controller-image file" [ ! -e "$T/out/iso-stage/bundle/harvester/controller-image" ]
+check "P6 none: metadata.yaml as the input's" cmp -s "$T/in/bundle/metadata.yaml" "$T/out/iso-stage/bundle/metadata.yaml"
 cleanup_t
 
 echo "passed $PASS, failed $FAIL"
