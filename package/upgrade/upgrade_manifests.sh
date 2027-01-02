@@ -989,6 +989,61 @@ EOF
   kubectl -n cattle-system patch ingress rancher-expose --patch-file ./rancher-expose.yaml --type=merge
 }
 
+# The controller image a release carries: one line, repository:tag, in bundle/harvester/controller-image, written
+# next to the image's archive, which an images.common entry of the bundle names (the prepare jobs import it on every
+# node). A cluster installed from an Elemental 3 installer ISO runs that ISO's controller through
+# containers.apiserver.image of the harvester ManagedChart (harvester-installer sets repository and tag). An Upgrade
+# keeps the ManagedChart's values, so without this step such a cluster would keep the installer's controller for good.
+# The same form of reference harvester-installer and scripts/package-harvester-iso-e3 accept (no digest).
+CONTROLLER_IMAGE_REF_RE='^([a-zA-Z0-9.-]+(:[0-9]+)?/)?[a-z0-9]+([._-][a-z0-9]+)*(/[a-z0-9]+([._-][a-z0-9]+)*)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+REPO_CONTROLLER_IMAGE=""
+
+# detect_repo_controller_image: REPO_CONTROLLER_IMAGE = the release's controller image, empty when the release carries
+# none (HTTP 404: a release without the file keeps the controller the cluster runs). An invalid file or a repository
+# that does not answer stops the job before anything is changed.
+detect_repo_controller_image() {
+  local url="$UPGRADE_REPO_BUNDLE_ROOT/harvester/controller-image" out code i=0 ref
+  out=$(mktemp)
+  while :; do
+    code=$(curl -sL -o "$out" -w '%{http_code}' "$url") || true
+    case "$code" in
+      200) break ;;
+      404) rm -f "$out"; REPO_CONTROLLER_IMAGE=""
+           echo "The release carries no controller image ($url: 404): the harvester chart keeps its controller image"
+           return 0 ;;
+    esac
+    i=$((i + 1))
+    if [ "$i" -ge "${CONTROLLER_IMAGE_TRIES:-30}" ]; then
+      rm -f "$out"
+      echo "[ERROR] Reading $url failed $i times (last HTTP code $code)."
+      return 1
+    fi
+    echo "Reading $url returned HTTP code $code, retrying ($i)..."
+    sleep "${CONTROLLER_IMAGE_RETRY_SECONDS:-10}"
+  done
+  ref=$(tr -d '[:space:]' < "$out")
+  rm -f "$out"
+  if [[ ! $ref =~ $CONTROLLER_IMAGE_REF_RE ]]; then
+    echo "[ERROR] $url holds \"$ref\", not a repository:tag reference."
+    return 1
+  fi
+  REPO_CONTROLLER_IMAGE="$ref"
+  echo "The release carries the controller image $REPO_CONTROLLER_IMAGE"
+}
+
+# set_managedchart_controller_image <ManagedChart patch file>: with REPO_CONTROLLER_IMAGE set, the harvester chart's
+# containers.apiserver.image repository and tag become that image (imagePullPolicy is left as it is: the chart's
+# IfNotPresent takes the image the prepare jobs imported). Without it the file is not changed.
+set_managedchart_controller_image() {
+  local target=$1 before
+  [ -n "$REPO_CONTROLLER_IMAGE" ] || return 0
+  before="$(yq e '.spec.values.containers.apiserver.image.repository // ""' "$target"):$(yq e '.spec.values.containers.apiserver.image.tag // ""' "$target")"
+  CI_REPOSITORY="${REPO_CONTROLLER_IMAGE%:*}" CI_TAG="${REPO_CONTROLLER_IMAGE##*:}" \
+    yq e -i '.spec.values.containers.apiserver.image.repository = strenv(CI_REPOSITORY) | .spec.values.containers.apiserver.image.tag = strenv(CI_TAG)' "$target"
+  if [ "$before" = ":" ]; then before="the chart's own image"; fi
+  echo "harvester chart: controller image $REPO_CONTROLLER_IMAGE (was $before)"
+}
+
 patch_longhorn_settings() {
   # set Longhorn default settings with Harvester expected values, only when they are not set in managedchart and LH uses the default value
   local target=$1
@@ -1147,6 +1202,7 @@ EOF
   fi
 
   patch_longhorn_settings ${hpatch}
+  set_managedchart_controller_image ${hpatch}
 
   update_managedchart_patch_file_annotations ${hpatch} $REPO_HARVESTER_CHART_VERSION
   update_managedchart_patch_file_unpause ${hpatch}
@@ -1696,6 +1752,7 @@ promote_addons() {
 
 wait_repo
 detect_repo
+detect_repo_controller_image
 detect_upgrade
 pre_upgrade_manifest
 preserve_overcommit_config
