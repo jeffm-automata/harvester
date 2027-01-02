@@ -1,0 +1,146 @@
+#!/bin/bash
+# Build the Harvester release ISO of the Elemental 3 line: the ISO an Upgrade downloads (Version .spec.isoURL). It is
+# the release ISO of Harvester's own build (scripts/build-iso) of the same version with the Elemental 3 parts added;
+# boot records, the official bundle and every other file stay as they are (xorriso replays the boot setup).
+#
+# Inputs (environment):
+#   BASE_ISO           the Harvester release ISO of this version (read only). Its harvester-release.yaml must be the
+#                      unchanged file of that release (os "Harvester <harvester>", no elemental3 block)
+#   OUTPUT_DIR, ISO_NAME  the ISO is written to $OUTPUT_DIR/$ISO_NAME.iso, with .sha256 and .sha512 next to it (the
+#                      Version's isoChecksum is the sha512)
+#   WORK_DIR           edited files and logs (default: $OUTPUT_DIR/$ISO_NAME.work; kept, with release.diff and
+#                      metadata.diff)
+#   UPGRADE_ARCHIVE    the upgrade image of this build (scripts/package-upgrade) as a zstd-compressed docker archive
+#                      that also carries the name rancher/harvester-upgrade:<harvester>, the image every Upgrade job of
+#                      the release runs
+#   UPGRADE_IMAGES     its image list (one name per line; must name docker.io/rancher/harvester-upgrade:<harvester>)
+#   HOST_EXTENSION     harvester-host.raw, the host extension of the release; HOST_EXTENSION_SHA256 its sha256
+#   OS_NAME            the release's "os": the PRETTY_NAME of the Elemental 3 OS image (Harvester's done criterion
+#                      for a node); OS_IMAGE the Elemental 3 OS image (elemental3.osImage)
+#   TRIAL_TIMEOUT      seconds of a trial boot (elemental3.trialTimeout, default 1500)
+#   JOB_FLOW           two-pass (default) or single (elemental3.jobFlow, package/upgrade/upgrade_node.sh)
+#   CONTROLLER_ARCHIVE, CONTROLLER_IMAGE  the controller image of this build, as for scripts/package-harvester-iso-e3
+#                      (scripts/lib/controller-image). No default; "none" builds a release without its own controller
+#                      (an Upgrade to it keeps the controller the cluster runs), with a warning
+# What is added:
+#   /harvester-release.yaml      os = OS_NAME and the elemental3 block (osImage, extension, extensionSHA256,
+#                                trialTimeout, jobFlow), read by package/upgrade/lib.sh
+#   /e3m/harvester-host.raw      the host extension
+#   /bundle/harvester/images/harvester-controller-<tag>.tar.zst, /bundle/harvester/images-lists/harvester-controller-<tag>.txt,
+#   /bundle/harvester/controller-image   the controller (the prepare jobs import every images.common archive on every
+#                                node; upgrade_manifests.sh sets the harvester chart's image to controller-image)
+#   /bundle/e3p/e3p-upgrade.tar.zst, /bundle/e3p/e3p-upgrade-images.txt   the upgrade image
+#   /bundle/metadata.yaml        two images.common entries appended: the controller's, then the upgrade image's, which
+#                                stays the last archive that names rancher/harvester-upgrade:<harvester> (imported last)
+# Every added or changed file is read back from the written ISO and compared.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+# CONTROLLER_ARCHIVE / CONTROLLER_IMAGE: the same checks and entries as the installer ISO
+# shellcheck source=scripts/lib/controller-image
+source "$here/lib/controller-image"
+
+: "${BASE_ISO:?BASE_ISO (the Harvester release ISO of this version) is not set}"
+: "${OUTPUT_DIR:?OUTPUT_DIR is not set}"
+: "${ISO_NAME:?ISO_NAME is not set}"
+: "${UPGRADE_ARCHIVE:?UPGRADE_ARCHIVE (the upgrade image archive) is not set}"
+: "${UPGRADE_IMAGES:?UPGRADE_IMAGES (the upgrade image list) is not set}"
+: "${HOST_EXTENSION:?HOST_EXTENSION (harvester-host.raw) is not set}"
+: "${HOST_EXTENSION_SHA256:?HOST_EXTENSION_SHA256 is not set}"
+: "${OS_NAME:?OS_NAME (the release os: the OS image PRETTY_NAME) is not set}"
+: "${OS_IMAGE:?OS_IMAGE (the Elemental 3 OS image) is not set}"
+TRIAL_TIMEOUT="${TRIAL_TIMEOUT:-1500}"
+JOB_FLOW="${JOB_FLOW:-two-pass}"
+WORK_DIR="${WORK_DIR:-$OUTPUT_DIR/$ISO_NAME.work}"
+ISO="$OUTPUT_DIR/$ISO_NAME.iso"
+
+for t in xorriso yq sha256sum sha512sum; do command -v "$t" > /dev/null || die "$t not found"; done
+for f in "$BASE_ISO" "$UPGRADE_ARCHIVE" "$UPGRADE_IMAGES" "$HOST_EXTENSION"; do [ -s "$f" ] || die "$f is missing or empty"; done
+[ "$(realpath "$BASE_ISO")" != "$(realpath -m "$ISO")" ] || die "the output ISO would replace BASE_ISO"
+echo "$HOST_EXTENSION_SHA256  $HOST_EXTENSION" | sha256sum -c --quiet - || die "$HOST_EXTENSION does not match its sha256"
+[[ $TRIAL_TIMEOUT =~ ^[1-9][0-9]*$ ]] || die "TRIAL_TIMEOUT $TRIAL_TIMEOUT is not a number of seconds"
+case "$JOB_FLOW" in two-pass|single) ;; *) die "JOB_FLOW $JOB_FLOW is neither two-pass nor single" ;; esac
+[[ $OS_NAME != *$'\n'* ]] || die "OS_NAME must be one line"
+[[ $OS_IMAGE =~ ^[^[:space:]]+$ ]] || die "OS_IMAGE $OS_IMAGE is not an image reference"
+controller_image_check release "an Upgrade to this release keeps the controller image the cluster runs (the harvester chart's containers.apiserver.image is not changed)"
+
+# work only in a directory this script made
+if [ -e "$WORK_DIR" ]; then
+    [ -f "$WORK_DIR/.harvester-release-work" ] || die "$WORK_DIR exists and is not a work directory of this script"
+    rm -rf -- "${WORK_DIR:?}"/*
+fi
+mkdir -p "$WORK_DIR" "$OUTPUT_DIR"
+touch "$WORK_DIR/.harvester-release-work"
+D="$WORK_DIR" LOG="$WORK_DIR/xorriso.log"
+
+xorriso -osirrox on -indev "$BASE_ISO" -extract /harvester-release.yaml "$D/harvester-release.yaml" \
+    -extract /bundle/metadata.yaml "$D/metadata.yaml" 2>> "$LOG" || die "cannot read $BASE_ISO (see $LOG)"
+chmod u+w "$D/harvester-release.yaml" "$D/metadata.yaml"
+cp "$D/harvester-release.yaml" "$D/harvester-release.orig.yaml"; cp "$D/metadata.yaml" "$D/metadata.orig.yaml"
+H="$(yq '.harvester // ""' "$D/harvester-release.yaml")"
+[ -n "$H" ] || die "$BASE_ISO: harvester-release.yaml names no harvester version"
+[ "$(yq '.os' "$D/harvester-release.yaml")" = "Harvester $H" ] ||
+    die "$BASE_ISO: harvester-release.yaml is not the unchanged file of Harvester $H (os is $(yq '.os' "$D/harvester-release.yaml"))"
+[ "$(yq '.elemental3 // "none"' "$D/harvester-release.yaml")" = none ] || die "$BASE_ISO: the release already has an elemental3 block"
+grep -qx "docker.io/rancher/harvester-upgrade:$H" "$UPGRADE_IMAGES" ||
+    die "$UPGRADE_IMAGES does not name docker.io/rancher/harvester-upgrade:$H, the image the Upgrade jobs of $H run"
+# iso_has <xorriso -find arguments>: BASE_ISO has a matching file or directory
+iso_has() { grep -q . < <(xorriso -indev "$BASE_ISO" -find "$@" 2> /dev/null); }
+for p in /e3m /bundle/e3p; do ! iso_has "$p" || die "$BASE_ISO already has $p"; done
+if [ -n "$CONTROLLER_NAME" ]; then
+    ! iso_has /bundle/harvester -name "$CONTROLLER_NAME*" || die "$BASE_ISO already has $CONTROLLER_NAME"
+    ! iso_has /bundle/harvester -name controller-image || die "$BASE_ISO already has a controller-image file"
+fi
+
+# the release file: os and the elemental3 block
+OS_NAME="$OS_NAME" OS_IMAGE="$OS_IMAGE" SHA="$HOST_EXTENSION_SHA256" TMO="$TRIAL_TIMEOUT" FLOW="$JOB_FLOW" \
+    yq -i '.os = strenv(OS_NAME) | .elemental3 = {"osImage": strenv(OS_IMAGE), "extension": "e3m/harvester-host.raw",
+           "extensionSHA256": strenv(SHA), "trialTimeout": (strenv(TMO) | to_number), "jobFlow": strenv(FLOW)}' "$D/harvester-release.yaml"
+[ "$(yq 'del(.os) | del(.elemental3)' "$D/harvester-release.yaml")" = "$(yq 'del(.os)' "$D/harvester-release.orig.yaml")" ] ||
+    die "the release file changed beyond os and elemental3"
+
+# metadata.yaml: the controller's entry, then the upgrade image's (the last one); paths as the bundle writes them
+pfx=""; case "$(yq '.images.common[0].list' "$D/metadata.yaml")" in /*) pfx=/ ;; esac
+added=1
+MAP=(-map "$UPGRADE_ARCHIVE" /bundle/e3p/e3p-upgrade.tar.zst -map "$UPGRADE_IMAGES" /bundle/e3p/e3p-upgrade-images.txt
+     -map "$HOST_EXTENSION" /e3m/harvester-host.raw)
+BACK=("$UPGRADE_ARCHIVE" /bundle/e3p/e3p-upgrade.tar.zst "$UPGRADE_IMAGES" /bundle/e3p/e3p-upgrade-images.txt
+      "$HOST_EXTENSION" /e3m/harvester-host.raw)
+if [ -n "$CONTROLLER_NAME" ]; then
+    n="$CONTROLLER_NAME"
+    controller_name_files "$D/$n.txt" "$D/controller-image"
+    metadata_append_common "$D/metadata.yaml" "$D/metadata.yaml" "${pfx}harvester/images-lists/$n.txt" "${pfx}harvester/images/$n.tar.zst"
+    added=2
+    MAP+=(-map "$CONTROLLER_ARCHIVE" "/bundle/harvester/images/$n.tar.zst" -map "$D/$n.txt" "/bundle/harvester/images-lists/$n.txt"
+          -map "$D/controller-image" /bundle/harvester/controller-image)
+    BACK+=("$CONTROLLER_ARCHIVE" "/bundle/harvester/images/$n.tar.zst" "$D/$n.txt" "/bundle/harvester/images-lists/$n.txt"
+           "$D/controller-image" /bundle/harvester/controller-image)
+fi
+metadata_append_common "$D/metadata.yaml" "$D/metadata.yaml" "${pfx}e3p/e3p-upgrade-images.txt" "${pfx}e3p/e3p-upgrade.tar.zst"
+del=""; for _ in $(seq "$added"); do del="$del | del(.images.common[-1])"; done
+[ "$(yq ".${del}" "$D/metadata.yaml")" = "$(yq '.' "$D/metadata.orig.yaml")" ] ||
+    die "metadata.yaml changed beyond the $added appended entries"
+diff -u "$D/harvester-release.orig.yaml" "$D/harvester-release.yaml" > "$D/release.diff" || true
+diff -u "$D/metadata.orig.yaml" "$D/metadata.yaml" > "$D/metadata.diff" || true
+
+rm -f "$ISO" "$ISO.sha256" "$ISO.sha512"
+xorriso -indev "$BASE_ISO" -outdev "$ISO" \
+    -map "$D/harvester-release.yaml" /harvester-release.yaml -map "$D/metadata.yaml" /bundle/metadata.yaml "${MAP[@]}" \
+    -boot_image any replay 2>> "$LOG" || die "xorriso failed (see $LOG)"
+
+# read every added or changed file back from the ISO
+R="$D/readback"; rm -rf "$R"; mkdir -p "$R"
+BACK+=("$D/harvester-release.yaml" /harvester-release.yaml "$D/metadata.yaml" /bundle/metadata.yaml)
+X=() i=0
+while [ "$i" -lt "${#BACK[@]}" ]; do X+=(-extract "${BACK[$((i+1))]}" "$R/$i"); i=$((i+2)); done
+xorriso -osirrox on -indev "$ISO" "${X[@]}" 2>> "$LOG" || die "cannot read $ISO back (see $LOG)"
+i=0
+while [ "$i" -lt "${#BACK[@]}" ]; do
+    cmp -s "${BACK[$i]}" "$R/$i" || die "read-back of ${BACK[$((i+1))]} differs from ${BACK[$i]}"
+    i=$((i+2))
+done
+rm -rf "$R"
+
+( cd "$OUTPUT_DIR" && sha256sum "$ISO_NAME.iso" > "$ISO_NAME.iso.sha256" && sha512sum "$ISO_NAME.iso" > "$ISO_NAME.iso.sha512" )
+echo "Release ISO: $ISO (Harvester $H, os \"$OS_NAME\", controller ${CONTROLLER_IMAGE:-none})"
